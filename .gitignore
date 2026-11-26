@@ -1,0 +1,21 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python cache (from make_icons.py)
+__pycache__/
+*.py[cod]
+
+# Local secrets & backups
+.env
+.env.*
+*.bak
+*.bak-*
+*.zip
+*.crx
+*.pem

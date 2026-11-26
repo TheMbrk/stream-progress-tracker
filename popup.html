@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Stream Progress Tracker</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="logo-group">
+        <div class="logo-icon">
+          <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+        </div>
+        <div>
+          <h1>Stream Tracker</h1>
+          <div class="header-sub">
+            <span class="version-label">v1.2.2 • 2-Way Sync</span>
+            <span id="sheets-badge" class="badge-sheets local">⚪ Local Only</span>
+          </div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-toggle-settings" class="icon-btn" title="Google Sheets & Filter Settings">
+          <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Settings Panel (Collapsible) -->
+    <section id="settings-panel" class="settings-panel hidden">
+      <div class="settings-header">
+        <h3>Google Sheets & Tracking Settings</h3>
+        <button id="btn-close-settings" class="close-btn" title="Close Settings">✕</button>
+      </div>
+      <div class="settings-content">
+        <label for="sheets-url-input">Google Apps Script Webhook URL:</label>
+        <div class="input-with-button">
+          <input type="url" id="sheets-url-input" placeholder="https://script.google.com/macros/s/.../exec" />
+          <button id="btn-save-sheets" class="btn btn-primary">Connect</button>
+        </div>
+        <div id="sheets-test-status" class="status-indicator"></div>
+
+        <div class="settings-row">
+          <div>
+            <label for="min-duration-input">Min Video Length (Anti-Reels):</label>
+            <div class="sub-label">Ignore clips & reels under:</div>
+          </div>
+          <div class="duration-input-group">
+            <input type="number" id="min-duration-input" min="1" max="60" value="7" />
+            <span>mins</span>
+          </div>
+        </div>
+
+        <div class="script-help">
+          <small>💡 <b>Multi-PC Sync:</b> Paste the same Web App URL on any computer to sync your shows, episodes, and resume timestamps automatically.</small>
+        </div>
+      </div>
+    </section>
+
+    <!-- Manual Tab Override (Collapsible) -->
+    <section id="manual-track-panel" class="manual-track-panel hidden">
+      <div class="manual-track-header">
+        <h4>🎯 Track Current Tab</h4>
+        <button id="btn-close-manual" class="close-btn">✕</button>
+      </div>
+      <div class="manual-track-body">
+        <input type="text" id="manual-title-input" placeholder="Series Title (e.g. Shogun)" />
+        <div class="manual-inputs-row">
+          <input type="number" id="manual-season-input" placeholder="Season #" min="1" />
+          <input type="text" id="manual-episode-input" placeholder="Episode (e.g. E05 or 5)" />
+        </div>
+        <button id="btn-save-manual" class="btn btn-primary full-width">Save & Start Tracking Tab</button>
+      </div>
+    </section>
+
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <input type="text" id="search-input" placeholder="Search shows..." />
+      <div class="button-group">
+        <button id="btn-sync-all" class="btn btn-sync" title="Sync all shows to Google Sheets">
+          🔄 Sync Sheets
+        </button>
+        <button id="btn-track-current" class="btn btn-secondary" title="Manually tag/track current tab">
+          🎯 Track Tab
+        </button>
+        <button id="btn-copy-md" class="btn btn-secondary" title="Copy Markdown table to clipboard">
+          📋 Copy MD
+        </button>
+        <button id="btn-export-file" class="btn btn-secondary" title="Download Series-Tracker.md">
+          📥 Export
+        </button>
+      </div>
+    </div>
+
+    <!-- Filter Tabs -->
+    <div class="tabs">
+      <button class="tab active" data-filter="watching">Watching (<span id="count-watching">0</span>)</button>
+      <button class="tab" data-filter="completed">Completed (<span id="count-completed">0</span>)</button>
+      <button class="tab" data-filter="all">All</button>
+    </div>
+
+    <!-- Shows List -->
+    <main id="shows-list" class="shows-list">
+      <!-- Populated via popup.js -->
+    </main>
+
+    <!-- Notification Toast -->
+    <div id="toast" class="toast">Copied to clipboard!</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
