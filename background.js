@@ -41,7 +41,7 @@ function slugify(text) {
   return slug || encodeURIComponent(text || "show");
 }
 
-const KNOWN_SITE_NAMES = /^(watch online|fmovies|hianime|123movies|goku|bflix|solarmovie|soap2day|bilibili|zoro|youtube)$/i;
+const KNOWN_SITE_NAMES = /^(watch online|fmovies|hianime|123movies|goku|bflix|solarmovie|soap2day|bilibili|zoro|youtube|popcornmovies|cinejoy|shuttletv|movy|miruro)$/i;
 const GENERIC_TITLES = /^(home|tv shows?|movies?|anime|series|watch|browse|search|episodes?|log in|sign in)$/i;
 const PLACEHOLDER_TITLES = /^(loading(?:\.{1,3}|…)?|untitled|about:blank|just a moment(?:\.{1,3}|…)?|please wait(?:\.{1,3}|…)?)$/i;
 const GENERIC_PATH_SEGMENTS = /^(watch|embed|video|videos|play|player|tv|series|show|shows|movie|movies|anime|episode|episodes|season|seasons|#)$/;
@@ -71,7 +71,7 @@ function stripSiteName(title, url) {
   } catch (e) {
     // no usable host: only the known-site list applies
   }
-  const segments = title.split(/\s+[-–—]\s+/);
+  const segments = title.split(/\s+[-–—·•]\s+/);
   while (segments.length > 1) {
     const last = segments[segments.length - 1].trim();
     const squeezed = last.toLowerCase().replace(/[^a-z0-9]/g, "");

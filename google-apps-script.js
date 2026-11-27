@@ -314,6 +314,25 @@ function slugifyTitle(title) {
   return id;
 }
 
+function parseProgressPercent(val, currentTime, duration) {
+  if (typeof val === "number" && !isNaN(val)) {
+    return Math.min(100, Math.max(0, Math.round(val <= 1 ? val * 100 : val)));
+  }
+  const str = String(val || "").trim();
+  const numMatch = str.match(/(\d+(?:\.\d+)?)/);
+  if (numMatch) {
+    const n = parseFloat(numMatch[1]);
+    if (!str.includes("%") && n > 0 && n <= 1) {
+      return Math.min(100, Math.round(n * 100));
+    }
+    return Math.min(100, Math.round(n));
+  }
+  if (duration > 0) {
+    return Math.min(100, Math.round((currentTime / duration) * 100));
+  }
+  return 0;
+}
+
 // Read all active and completed series (Watching) and movies (Movies) for cross-device syncing
 function getShowsFromSheet() {
   const ss = getSpreadsheet();
@@ -354,14 +373,7 @@ function getShowsFromSheet() {
 
       const currentTime = parseTimeToSeconds(timestampStr);
       const duration = parseTimeToSeconds(durationStr);
-
-      let progressPercent = 0;
-      const pMatch = progressRaw.match(/(\d+)/);
-      if (pMatch) {
-        progressPercent = parseInt(pMatch[1], 10);
-      } else if (duration > 0) {
-        progressPercent = Math.min(100, Math.round((currentTime / duration) * 100));
-      }
+      const progressPercent = parseProgressPercent(row[5], currentTime, duration);
 
       const isCompleted = statusRaw.toLowerCase().includes("completed") || progressPercent >= 90;
       const url = extractHyperlinkUrl(formulas[i] ? formulas[i][0] : "", row[9]);
@@ -404,21 +416,13 @@ function getShowsFromSheet() {
 
       const timestampStr = String(row[1] || "").trim();
       const durationStr = String(row[2] || "").trim();
-      const progressRaw = String(row[3] || "").trim();
       const statusRaw = String(row[4] || "").trim();
       const sceneAnchor = String(row[5] || "").trim();
       const lastWatchedRaw = row[6];
 
       const currentTime = parseTimeToSeconds(timestampStr);
       const duration = parseTimeToSeconds(durationStr);
-
-      let progressPercent = 0;
-      const pMatch = progressRaw.match(/(\d+)/);
-      if (pMatch) {
-        progressPercent = parseInt(pMatch[1], 10);
-      } else if (duration > 0) {
-        progressPercent = Math.min(100, Math.round((currentTime / duration) * 100));
-      }
+      const progressPercent = parseProgressPercent(row[3], currentTime, duration);
 
       const isCompleted = statusRaw.toLowerCase().includes("completed") || progressPercent >= 90;
       const url = extractHyperlinkUrl(formulas[i] ? formulas[i][0] : "", row[7]);
