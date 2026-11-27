@@ -1,6 +1,14 @@
 # Stream Progress Tracker (Chrome / Edge Extension)
 
-A lightweight Manifest V3 browser extension built to track TV series and anime playback on free streaming sites, with **live Google Sheets syncing**, automatic **anti-reels noise filtering**, 1-click video resume, and Obsidian vault export.
+A lightweight Manifest V3 browser extension built to track TV series, anime, and movie playback on free streaming sites, with **live Google Sheets syncing**, automatic **anti-reels noise filtering**, 1-click video resume, and Obsidian vault export.
+
+---
+
+## What's New in v1.3.0 (Movie Support & Split Sheet Tabs)
+
+- 🎬 **Automatic Movie Detection:** Recognizes movie URLs (`/movie/`, `/film/`) and DOM metadata (`og:type="video.movie"`, movie breadcrumbs, `"Full Movie"` titles) so movies are tracked as **Movie** instead of defaulting to `Episode 1`.
+- 📑 **Split Google Sheet Tabs:** TV series and anime stay in the **`Watching`** tab while movies automatically sync to a dedicated **`Movies`** tab (`Movie Title | Timestamp | Duration | Progress | Status | Scene Anchor | Last Watched | Resume Link`). Two-way sync pulls from both tabs.
+- 🏷️ **Popup Type Filters & 1-Click Reclassify:** Filter by **All / Series / Movies**, toggle **Series / Movie** inside **🎯 Track Tab**, or click any card's badge to switch its type and move it between Sheet tabs automatically.
 
 ---
 

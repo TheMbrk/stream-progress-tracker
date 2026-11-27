@@ -17,10 +17,12 @@
 
 // If using inside Extensions > Apps Script, leave SHEET_URL empty ("").
 // If creating a standalone script at script.google.com, paste your Google Sheet URL here:
-const SHEET_URL = "";
+const SHEET_URL = ""; 
 
 const SHEET_NAME = "Watching";
+const MOVIES_SHEET_NAME = "Movies";
 const TIME_COLUMN = 4; // Timestamp and Duration are plain text; Sheets reads "25:41" as 25 hours otherwise
+const MOVIE_TIME_COLUMN = 2;
 const HEADERS = [
   "Show Title",
   "Season",
@@ -33,12 +35,65 @@ const HEADERS = [
   "Last Watched",
   "Resume Link"
 ];
+const MOVIE_HEADERS = [
+  "Movie Title",
+  "Timestamp",
+  "Duration",
+  "Progress",
+  "Status",
+  "Scene Anchor",
+  "Last Watched",
+  "Resume Link"
+];
+
+function isMovieUrl(url) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  const pathMatch = lower.match(/^https?:\/\/[^/]+([^?#]*)/);
+  const path = pathMatch ? pathMatch[1] : lower;
+  if (/\/(?:tv|series|shows?|anime|episodes?)(?:\/|$)/.test(path)) return false;
+  if (/(?:^|\/)(?:movies?|films?|watch-movie)(?:\/|$)/.test(path)) return true;
+  return /[?&](?:type|media)=(?:movie|film)(?:&|$)/.test(lower);
+}
 
 function getSpreadsheet() {
   if (SHEET_URL && SHEET_URL.trim().length > 0) {
     return SpreadsheetApp.openByUrl(SHEET_URL.trim());
   }
   return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function ensureSheet(ss, sheetName, isMovie) {
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+    if (isMovie) {
+      initMoviesSheetLayout(sheet);
+    } else {
+      initSheetLayout(sheet);
+    }
+  } else if (sheet.getLastRow() === 0) {
+    if (isMovie) {
+      initMoviesSheetLayout(sheet);
+    } else {
+      initSheetLayout(sheet);
+    }
+  }
+  return sheet;
+}
+
+function findRowByTitle(sheet, title) {
+  if (!sheet) return -1;
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return -1;
+  const titles = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  const searchTitle = title.toLowerCase();
+  for (let i = 0; i < titles.length; i++) {
+    if (String(titles[i][0]).trim().toLowerCase() === searchTitle) {
+      return i + 2; // +2 for 1-based index and header row
+    }
+  }
+  return -1;
 }
 
 // Handles POST requests from the browser extension
@@ -50,51 +105,112 @@ function doPost(e) {
 
     const data = JSON.parse(e.postData.contents);
     const ss = getSpreadsheet();
-    let sheet = ss.getSheetByName(SHEET_NAME);
-
-    // Initialize sheet if it doesn't exist
-    if (!sheet) {
-      sheet = ss.insertSheet(SHEET_NAME);
-      initSheetLayout(sheet);
-    }
-
-    // Ensure header row exists
-    if (sheet.getLastRow() === 0) {
-      initSheetLayout(sheet);
-    }
 
     const showTitle = (data.showTitle || data.title || "").trim();
     if (!showTitle) {
       return jsonResponse({ status: "error", message: "Missing show title" }, 400);
     }
 
-    const season = data.season ? `S${String(data.season).padStart(2, "0")}` : (data.seasonString || "—");
-    const episode = data.episodeString || (data.episode ? `E${String(data.episode).padStart(2, "0")}` : "Episode 1");
+    const isMovie =
+      data.mediaType === "movie" ||
+      String(data.episodeString || "").trim().toLowerCase() === "movie" ||
+      (!data.mediaType && isMovieUrl(data.url));
+
     const timestamp = data.currentTimeFormatted || data.formattedTime || formatSeconds(data.currentTime);
     const duration = data.durationFormatted || data.formattedDuration || formatSeconds(data.duration);
     const progressPercent = typeof data.progressPercent === "number" ? Math.round(data.progressPercent) : 0;
     const progress = `${progressPercent}%`;
-    const status = progressPercent >= 90 ? "🟢 Completed" : "🟡 Watching";
-    const sceneAnchor = data.sceneAnchor || "";
-    const lastWatched = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "UTC", "yyyy-MM-dd HH:mm");
+    let status;
+    if (data.status === "completed") {
+      status = "🟢 Completed";
+    } else if (data.status === "watching") {
+      status = "🟡 Watching";
+    } else {
+      status = progressPercent >= 90 ? "🟢 Completed" : "🟡 Watching";
+    }
+    let sceneAnchor = data.sceneAnchor || "";
+    const lastWatched = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "GMT+8", "yyyy-MM-dd HH:mm");
     const resumeUrl = data.url || "";
     const linkFormula = resumeUrl ? `=HYPERLINK("${resumeUrl}", "▶ Resume")` : "—";
 
-    // Scan column A to find if showTitle already exists (case-insensitive)
-    const lastRow = sheet.getLastRow();
-    let targetRow = -1;
-
-    if (lastRow > 1) {
-      const titles = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-      const searchTitle = showTitle.toLowerCase();
-      for (let i = 0; i < titles.length; i++) {
-        if (String(titles[i][0]).trim().toLowerCase() === searchTitle) {
-          targetRow = i + 2; // +2 for 1-based index and header row
-          break;
+    if (isMovie) {
+      // If this movie previously lived in Watching (as "Episode 1"), carry over its anchor and clean up the old row
+      const watchingSheet = ss.getSheetByName(SHEET_NAME);
+      const oldWatchingRow = findRowByTitle(watchingSheet, showTitle);
+      if (oldWatchingRow > 1) {
+        if (!sceneAnchor) {
+          const oldAnchor = watchingSheet.getRange(oldWatchingRow, 8).getValue();
+          if (oldAnchor) sceneAnchor = String(oldAnchor);
         }
+        watchingSheet.deleteRow(oldWatchingRow);
+      }
+
+      const movieSheet = ensureSheet(ss, MOVIES_SHEET_NAME, true);
+      const targetRow = findRowByTitle(movieSheet, showTitle);
+      const rowValues = [
+        showTitle,
+        timestamp,
+        duration,
+        progress,
+        status,
+        sceneAnchor,
+        lastWatched,
+        linkFormula
+      ];
+
+      let action = "inserted";
+      let writtenRow = targetRow;
+      if (targetRow > 1) {
+        if (!sceneAnchor) {
+          const existingAnchor = movieSheet.getRange(targetRow, 6).getValue();
+          if (existingAnchor) rowValues[5] = existingAnchor;
+        }
+        movieSheet.getRange(targetRow, MOVIE_TIME_COLUMN, 1, 2).setNumberFormat("@");
+        movieSheet.getRange(targetRow, 1, 1, rowValues.length).setValues([rowValues]);
+        action = "updated";
+      } else {
+        writtenRow = movieSheet.getLastRow() + 1;
+        movieSheet.getRange(writtenRow, MOVIE_TIME_COLUMN, 1, 2).setNumberFormat("@");
+        movieSheet.getRange(writtenRow, 1, 1, rowValues.length).setValues([rowValues]);
+        action = "inserted";
+      }
+
+      const rowRange = movieSheet.getRange(writtenRow, 1, 1, rowValues.length);
+      rowRange.setVerticalAlignment("middle");
+      movieSheet.getRange(writtenRow, 2, 1, 4).setHorizontalAlignment("center");
+      movieSheet.getRange(writtenRow, 7, 1, 2).setHorizontalAlignment("center");
+
+      return jsonResponse({
+        status: "success",
+        action: action,
+        tab: MOVIES_SHEET_NAME,
+        mediaType: "movie",
+        row: writtenRow,
+        showTitle: showTitle,
+        episode: "Movie",
+        timestamp: timestamp,
+        progress: progress
+      });
+    }
+
+    // Series / Anime -> Watching tab
+    if (data.previousMediaType === "movie") {
+      const movieSheet = ss.getSheetByName(MOVIES_SHEET_NAME);
+      const oldMovieRow = findRowByTitle(movieSheet, showTitle);
+      if (oldMovieRow > 1) {
+        if (!sceneAnchor) {
+          const oldAnchor = movieSheet.getRange(oldMovieRow, 6).getValue();
+          if (oldAnchor) sceneAnchor = String(oldAnchor);
+        }
+        movieSheet.deleteRow(oldMovieRow);
       }
     }
 
+    const sheet = ensureSheet(ss, SHEET_NAME, false);
+    const season = data.season ? `S${String(data.season).padStart(2, "0")}` : (data.seasonString || "—");
+    const episode = data.episodeString || (data.episode ? `E${String(data.episode).padStart(2, "0")}` : "Episode 1");
+
+    const targetRow = findRowByTitle(sheet, showTitle);
     const rowValues = [
       showTitle,
       season,
@@ -109,8 +225,8 @@ function doPost(e) {
     ];
 
     let action = "inserted";
+    let writtenRow = targetRow;
     if (targetRow > 1) {
-      // Existing show: If sceneAnchor was blank in update, keep existing anchor
       if (!sceneAnchor) {
         const existingAnchor = sheet.getRange(targetRow, 8).getValue();
         if (existingAnchor) {
@@ -121,23 +237,24 @@ function doPost(e) {
       sheet.getRange(targetRow, 1, 1, rowValues.length).setValues([rowValues]);
       action = "updated";
     } else {
-      // New show: append row
-      targetRow = lastRow + 1;
-      sheet.getRange(targetRow, TIME_COLUMN, 1, 2).setNumberFormat("@");
-      sheet.getRange(targetRow, 1, 1, rowValues.length).setValues([rowValues]);
+      writtenRow = sheet.getLastRow() + 1;
+      sheet.getRange(writtenRow, TIME_COLUMN, 1, 2).setNumberFormat("@");
+      sheet.getRange(writtenRow, 1, 1, rowValues.length).setValues([rowValues]);
       action = "inserted";
     }
 
     // Apply neat formatting to the data row
-    const rowRange = sheet.getRange(targetRow, 1, 1, rowValues.length);
+    const rowRange = sheet.getRange(writtenRow, 1, 1, rowValues.length);
     rowRange.setVerticalAlignment("middle");
-    sheet.getRange(targetRow, 2, 1, 5).setHorizontalAlignment("center");
-    sheet.getRange(targetRow, 9, 1, 2).setHorizontalAlignment("center");
+    sheet.getRange(writtenRow, 2, 1, 5).setHorizontalAlignment("center");
+    sheet.getRange(writtenRow, 9, 1, 2).setHorizontalAlignment("center");
 
     return jsonResponse({
       status: "success",
       action: action,
-      row: targetRow,
+      tab: SHEET_NAME,
+      mediaType: "series",
+      row: writtenRow,
       showTitle: showTitle,
       episode: episode,
       timestamp: timestamp,
@@ -173,102 +290,160 @@ function doGet(e) {
   }
 }
 
-// Read all active and completed shows from the Watching tab for cross-device syncing
+function extractHyperlinkUrl(formula, cellVal) {
+  let url = "";
+  if (formula) {
+    const matchUrl = formula.match(/=HYPERLINK\(\s*["']([^"']+)["']/i);
+    if (matchUrl) url = matchUrl[1];
+  }
+  if (!url && typeof cellVal === "string" && cellVal.startsWith("http")) {
+    url = cellVal;
+  }
+  return url;
+}
+
+function slugifyTitle(title) {
+  let id = title
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+  if (!id) {
+    id = encodeURIComponent(title);
+  }
+  return id;
+}
+
+// Read all active and completed series (Watching) and movies (Movies) for cross-device syncing
 function getShowsFromSheet() {
   const ss = getSpreadsheet();
-  const sheet = ss.getSheetByName(SHEET_NAME);
-  if (!sheet) return [];
-
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return [];
-
-  const numRows = lastRow - 1;
-  const values = sheet.getRange(2, 1, numRows, 10).getValues();
-  const formulas = sheet.getRange(2, 10, numRows, 1).getFormulas();
-
   const shows = [];
-  for (let i = 0; i < values.length; i++) {
-    const row = values[i];
-    const showTitle = String(row[0] || "").trim();
-    if (!showTitle) continue;
 
-    const seasonRaw = String(row[1] || "").trim();
-    const episodeRaw = String(row[2] || "").trim();
-    const timestampStr = String(row[3] || "").trim();
-    const durationStr = String(row[4] || "").trim();
-    const progressRaw = String(row[5] || "").trim();
-    const statusRaw = String(row[6] || "").trim();
-    const sceneAnchor = String(row[7] || "").trim();
-    const lastWatchedRaw = row[8];
+  // 1. Series / Anime from Watching tab
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (sheet && sheet.getLastRow() > 1) {
+    const numRows = sheet.getLastRow() - 1;
+    const values = sheet.getRange(2, 1, numRows, 10).getValues();
+    const formulas = sheet.getRange(2, 10, numRows, 1).getFormulas();
 
-    // Parse Season number
-    let seasonNum = null;
-    const sMatch = seasonRaw.match(/\b(?:Season|S)?\s*(\d+)\b/i);
-    if (sMatch && seasonRaw !== "—") {
-      seasonNum = parseInt(sMatch[1], 10);
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const showTitle = String(row[0] || "").trim();
+      if (!showTitle) continue;
+
+      const seasonRaw = String(row[1] || "").trim();
+      const episodeRaw = String(row[2] || "").trim();
+      const timestampStr = String(row[3] || "").trim();
+      const durationStr = String(row[4] || "").trim();
+      const progressRaw = String(row[5] || "").trim();
+      const statusRaw = String(row[6] || "").trim();
+      const sceneAnchor = String(row[7] || "").trim();
+      const lastWatchedRaw = row[8];
+
+      let seasonNum = null;
+      const sMatch = seasonRaw.match(/\b(?:Season|S)?\s*(\d+)\b/i);
+      if (sMatch && seasonRaw !== "—") {
+        seasonNum = parseInt(sMatch[1], 10);
+      }
+
+      let episodeNum = null;
+      const epMatch = episodeRaw.match(/(?:Episode|Ep|E)\s*(\d+)/i) || episodeRaw.match(/(\d+)/);
+      if (epMatch) {
+        episodeNum = parseInt(epMatch[1], 10);
+      }
+
+      const currentTime = parseTimeToSeconds(timestampStr);
+      const duration = parseTimeToSeconds(durationStr);
+
+      let progressPercent = 0;
+      const pMatch = progressRaw.match(/(\d+)/);
+      if (pMatch) {
+        progressPercent = parseInt(pMatch[1], 10);
+      } else if (duration > 0) {
+        progressPercent = Math.min(100, Math.round((currentTime / duration) * 100));
+      }
+
+      const isCompleted = statusRaw.toLowerCase().includes("completed") || progressPercent >= 90;
+      const url = extractHyperlinkUrl(formulas[i] ? formulas[i][0] : "", row[9]);
+      const lastUpdated = parseDateToEpoch(lastWatchedRaw);
+      const movieFallback = episodeRaw.toLowerCase() === "movie" || isMovieUrl(url);
+
+      shows.push({
+        id: slugifyTitle(showTitle),
+        title: showTitle,
+        mediaType: movieFallback ? "movie" : "series",
+        season: movieFallback ? null : seasonNum,
+        seasonString: movieFallback ? "—" : (seasonRaw || (seasonNum ? `S${String(seasonNum).padStart(2, "0")}` : "—")),
+        episode: movieFallback ? "Movie" : (episodeRaw || (episodeNum ? `Episode ${episodeNum}` : "Episode 1")),
+        episodeNum: movieFallback ? null : episodeNum,
+        currentTime: currentTime,
+        formattedTime: timestampStr || formatSeconds(currentTime),
+        duration: duration,
+        formattedDuration: durationStr || formatSeconds(duration),
+        progressPercent: progressPercent,
+        status: isCompleted ? "completed" : "watching",
+        sceneAnchor: sceneAnchor,
+        url: url,
+        lastUpdated: lastUpdated,
+        syncStatus: "synced"
+      });
     }
+  }
 
-    // Parse Episode number
-    let episodeNum = null;
-    const epMatch = episodeRaw.match(/(?:Episode|Ep|E)\s*(\d+)/i) || episodeRaw.match(/(\d+)/);
-    if (epMatch) {
-      episodeNum = parseInt(epMatch[1], 10);
+  // 2. Movies from Movies tab
+  const movieSheet = ss.getSheetByName(MOVIES_SHEET_NAME);
+  if (movieSheet && movieSheet.getLastRow() > 1) {
+    const numRows = movieSheet.getLastRow() - 1;
+    const values = movieSheet.getRange(2, 1, numRows, 8).getValues();
+    const formulas = movieSheet.getRange(2, 8, numRows, 1).getFormulas();
+
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const movieTitle = String(row[0] || "").trim();
+      if (!movieTitle) continue;
+
+      const timestampStr = String(row[1] || "").trim();
+      const durationStr = String(row[2] || "").trim();
+      const progressRaw = String(row[3] || "").trim();
+      const statusRaw = String(row[4] || "").trim();
+      const sceneAnchor = String(row[5] || "").trim();
+      const lastWatchedRaw = row[6];
+
+      const currentTime = parseTimeToSeconds(timestampStr);
+      const duration = parseTimeToSeconds(durationStr);
+
+      let progressPercent = 0;
+      const pMatch = progressRaw.match(/(\d+)/);
+      if (pMatch) {
+        progressPercent = parseInt(pMatch[1], 10);
+      } else if (duration > 0) {
+        progressPercent = Math.min(100, Math.round((currentTime / duration) * 100));
+      }
+
+      const isCompleted = statusRaw.toLowerCase().includes("completed") || progressPercent >= 90;
+      const url = extractHyperlinkUrl(formulas[i] ? formulas[i][0] : "", row[7]);
+      const lastUpdated = parseDateToEpoch(lastWatchedRaw);
+
+      shows.push({
+        id: slugifyTitle(movieTitle),
+        title: movieTitle,
+        mediaType: "movie",
+        season: null,
+        seasonString: "—",
+        episode: "Movie",
+        episodeNum: null,
+        currentTime: currentTime,
+        formattedTime: timestampStr || formatSeconds(currentTime),
+        duration: duration,
+        formattedDuration: durationStr || formatSeconds(duration),
+        progressPercent: progressPercent,
+        status: isCompleted ? "completed" : "watching",
+        sceneAnchor: sceneAnchor,
+        url: url,
+        lastUpdated: lastUpdated,
+        syncStatus: "synced"
+      });
     }
-
-    const currentTime = parseTimeToSeconds(timestampStr);
-    const duration = parseTimeToSeconds(durationStr);
-
-    let progressPercent = 0;
-    const pMatch = progressRaw.match(/(\d+)/);
-    if (pMatch) {
-      progressPercent = parseInt(pMatch[1], 10);
-    } else if (duration > 0) {
-      progressPercent = Math.min(100, Math.round((currentTime / duration) * 100));
-    }
-
-    const isCompleted = statusRaw.toLowerCase().includes("completed") || progressPercent >= 90;
-
-    // Extract URL from formula =HYPERLINK("...", "▶ Resume") or raw cell value
-    let url = "";
-    const formula = formulas[i] ? formulas[i][0] : "";
-    if (formula) {
-      const matchUrl = formula.match(/=HYPERLINK\(\s*["']([^"']+)["']/i);
-      if (matchUrl) url = matchUrl[1];
-    }
-    if (!url && typeof row[9] === "string" && row[9].startsWith("http")) {
-      url = row[9];
-    }
-
-    const lastUpdated = parseDateToEpoch(lastWatchedRaw);
-
-    // Slugify title for show ID
-    let showId = showTitle
-      .toLowerCase()
-      .replace(/[^\w\s-]/g, "")
-      .trim()
-      .replace(/\s+/g, "-");
-    if (!showId) {
-      showId = encodeURIComponent(showTitle);
-    }
-
-    shows.push({
-      id: showId,
-      title: showTitle,
-      season: seasonNum,
-      seasonString: seasonRaw || (seasonNum ? `S${String(seasonNum).padStart(2, "0")}` : "—"),
-      episode: episodeRaw || (episodeNum ? `Episode ${episodeNum}` : "Episode 1"),
-      episodeNum: episodeNum,
-      currentTime: currentTime,
-      formattedTime: timestampStr || formatSeconds(currentTime),
-      duration: duration,
-      formattedDuration: durationStr || formatSeconds(duration),
-      progressPercent: progressPercent,
-      status: isCompleted ? "completed" : "watching",
-      sceneAnchor: sceneAnchor,
-      url: url,
-      lastUpdated: lastUpdated,
-      syncStatus: "synced"
-    });
   }
 
   return shows;
@@ -339,6 +514,32 @@ function initSheetLayout(sheet) {
   sheet.setColumnWidth(8, 220); // Scene Anchor
   sheet.setColumnWidth(9, 140); // Last Watched
   sheet.setColumnWidth(10, 110); // Resume Link
+
+  sheet.setFrozenRows(1);
+}
+
+// Initialize Movies sheet headers and styling
+function initMoviesSheetLayout(sheet) {
+  sheet.clear();
+  sheet.appendRow(MOVIE_HEADERS);
+
+  const headerRange = sheet.getRange(1, 1, 1, MOVIE_HEADERS.length);
+  headerRange.setBackground("#451a03"); // Warm amber-dark header to distinguish Movies from Watching
+  headerRange.setFontColor("#fef3c7");
+  headerRange.setFontWeight("bold");
+  headerRange.setFontFamily("Roboto");
+  headerRange.setHorizontalAlignment("center");
+  headerRange.setVerticalAlignment("middle");
+  sheet.setRowHeight(1, 38);
+
+  sheet.setColumnWidth(1, 240); // Movie Title
+  sheet.setColumnWidth(2, 95);  // Timestamp
+  sheet.setColumnWidth(3, 95);  // Duration
+  sheet.setColumnWidth(4, 85);  // Progress
+  sheet.setColumnWidth(5, 120); // Status
+  sheet.setColumnWidth(6, 220); // Scene Anchor
+  sheet.setColumnWidth(7, 140); // Last Watched
+  sheet.setColumnWidth(8, 110); // Resume Link
 
   sheet.setFrozenRows(1);
 }

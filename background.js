@@ -163,19 +163,42 @@ function overrideKey(url) {
   return identifies ? `key:${parsed.hostname}${path}` : null;
 }
 
-// Exact URL first (the episode the user typed still applies), then same show on another episode.
+// Exact URL first (the episode Mark typed still applies), then same show on another episode.
 function findOverride(overrides, url) {
   if (overrides[url]) return { ...overrides[url], exact: true };
   const key = overrideKey(url);
   return key && overrides[key] ? { ...overrides[key], exact: false } : null;
 }
 
-// Clean title and extract season/episode info
-function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverride) {
+// True when a URL path or query explicitly identifies a movie page (never matches /tv/, /series/, /anime/)
+function isMovieUrl(url) {
+  if (!url) return false;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (e) {
+    return false;
+  }
+  const path = parsed.pathname.toLowerCase();
+  if (/\/(?:tv|series|shows?|anime|episodes?)(?:\/|$)/.test(path)) return false;
+  if (/(?:^|\/)(?:movies?|films?|watch-movie)(?:\/|$)/.test(path)) return true;
+  const typeParam = (parsed.searchParams.get("type") || parsed.searchParams.get("media") || "").toLowerCase();
+  return typeParam === "movie" || typeParam === "film";
+}
+
+// True when the page title explicitly advertises a full movie
+function isMovieTitleHint(rawTitle, domTitle) {
+  const combined = `${rawTitle || ""} ${domTitle || ""}`;
+  return /\b(?:full\s+movie|watch\s+movie|movie\s+online)\b/i.test(combined);
+}
+
+// Clean title and extract season/episode/movie info
+function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverride, domMediaType) {
   const pageUrl = url || "";
+  const urlIsMovie = isMovieUrl(pageUrl);
   const fromTitle = episodeFromText(cleanTitle(rawTitle, pageUrl));
   const fromUrl = episodeFromUrl(pageUrl);
-  const fromDom = episodeFromText(domEpisode);
+  const fromDom = urlIsMovie ? { season: null, episode: null } : episodeFromText(domEpisode);
   const fromDomTitle = episodeFromText(domTitle);
 
   const firstOf = (field) =>
@@ -186,13 +209,32 @@ function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverrid
 
   // ?ep= is the last resort: on some sites it is an internal ID, and the page's own
   // active-episode button (fromDom above) is the better answer when there is one.
-  if (episode === null) {
+  if (episode === null && !urlIsMovie) {
     try {
       const ep = new URL(pageUrl).searchParams.get("ep");
       if (ep && /^\d{1,4}$/.test(ep)) episode = parseInt(ep, 10);
     } catch (e) {
       // ignore
     }
+  }
+
+  // Classify mediaType: manual override > explicit movie URL/DOM > series tokens > movie title hint
+  let mediaType = null;
+  if (manualOverride && (manualOverride.mediaType === "movie" || manualOverride.mediaType === "series")) {
+    mediaType = manualOverride.mediaType;
+  } else if (urlIsMovie || domMediaType === "movie") {
+    mediaType = "movie";
+  } else if (episode !== null || season !== null || domMediaType === "series") {
+    mediaType = "series";
+  } else if (isMovieTitleHint(rawTitle, domTitle)) {
+    mediaType = "movie";
+  } else if (manualOverride) {
+    mediaType = "series";
+  }
+
+  if (mediaType === "movie") {
+    season = null;
+    episode = null;
   }
 
   const withoutTokens = (text) =>
@@ -207,12 +249,14 @@ function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverrid
   let showTitle = "";
   if (manualOverride && manualOverride.title) {
     showTitle = manualOverride.title.trim();
-    if (manualOverride.exact) {
-      season = manualOverride.season || season;
-      const manualEp = manualOverride.episodeNum;
-      if (manualEp !== null && manualEp !== undefined) episode = manualEp;
-    } else if (season === null) {
-      season = manualOverride.season || null;
+    if (mediaType !== "movie") {
+      if (manualOverride.exact) {
+        season = manualOverride.season || season;
+        const manualEp = manualOverride.episodeNum;
+        if (manualEp !== null && manualEp !== undefined) episode = manualEp;
+      } else if (season === null) {
+        season = manualOverride.season || null;
+      }
     }
   } else {
     const domName = withoutTokens(cleanTitle(domTitle, pageUrl));
@@ -231,7 +275,7 @@ function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverrid
       const segments = new URL(pageUrl).pathname.split("/").filter(Boolean);
       for (let i = segments.length - 1; i >= 0; i--) {
         const seg = segments[i].replace(/[-_]/g, " ").trim();
-        if (seg && !/^\d+$/.test(seg) && !/(watch|embed|video|play)/i.test(seg)) {
+        if (seg && !/^\d+$/.test(seg) && !/(watch|embed|video|play|movie|movies|film|films)/i.test(seg)) {
           showTitle = seg;
           break;
         }
@@ -243,12 +287,14 @@ function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverrid
 
   const hasRealTitle = Boolean(showTitle && showTitle.length >= 2);
   if (!showTitle) {
-    showTitle = "Unknown Series";
+    showTitle = mediaType === "movie" ? "Unknown Movie" : "Unknown Series";
   }
 
-  const seasonStr = season !== null ? `S${String(season).padStart(2, "0")}` : "—";
+  const seasonStr = mediaType === "movie" ? "—" : (season !== null ? `S${String(season).padStart(2, "0")}` : "—");
   let epString;
-  if (manualOverride && manualOverride.exact && manualOverride.episode && manualOverride.episodeNum == null) {
+  if (mediaType === "movie") {
+    epString = "Movie";
+  } else if (manualOverride && manualOverride.exact && manualOverride.episode && manualOverride.episodeNum == null) {
     epString = manualOverride.episode;
   } else if (season !== null && episode !== null) {
     epString = `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
@@ -261,21 +307,30 @@ function parseTitleAndEpisode(rawTitle, url, domTitle, domEpisode, manualOverrid
     epString = "Episode 1";
   }
 
+  const isMovie = mediaType === "movie" && (Boolean(manualOverride) || hasRealTitle);
+  const isSeries = mediaType === "series" && (Boolean(manualOverride) || (episode !== null && hasRealTitle));
+
   return {
     showTitle,
+    mediaType: mediaType || "series",
     season,
     seasonString: seasonStr,
     episode: epString,
     episodeNum: episode,
     showId: slugify(showTitle),
-    isSeries: Boolean(manualOverride) || (episode !== null && hasRealTitle)
+    isMovie,
+    isSeries,
+    isTrackable: isMovie || isSeries
   };
 }
 
-// True only when the saved position really belongs to the episode on this page.
+// True only when the saved position really belongs to the episode (or movie) on this page.
 function isSameEpisode(show, parsed, pageUrl) {
   const bare = (url) => (url || "").split("#")[0];
   if (bare(show.url) === bare(pageUrl)) return true;
+  if (show.mediaType === "movie" || parsed.mediaType === "movie") {
+    return show.mediaType === "movie" && parsed.mediaType === "movie";
+  }
   if (parsed.episodeNum === null || show.episodeNum === null || show.episodeNum === undefined) return false;
   if (parsed.episodeNum !== show.episodeNum) return false;
   const bothHaveSeason = parsed.season !== null && show.season !== null && show.season !== undefined;
@@ -308,15 +363,18 @@ async function syncShowToGoogleSheets(show, force = false) {
 
   const payload = {
     showTitle: show.title,
-    season: show.season,
-    seasonString: show.seasonString || (show.season ? `S${String(show.season).padStart(2, "0")}` : "—"),
-    episode: show.episodeNum,
-    episodeString: show.episode,
+    mediaType: show.mediaType || (isMovieUrl(show.url) ? "movie" : "series"),
+    previousMediaType: show.previousMediaType || "",
+    season: show.mediaType === "movie" ? null : show.season,
+    seasonString: show.mediaType === "movie" ? "—" : (show.seasonString || (show.season ? `S${String(show.season).padStart(2, "0")}` : "—")),
+    episode: show.mediaType === "movie" ? null : show.episodeNum,
+    episodeString: show.mediaType === "movie" ? "Movie" : show.episode,
     currentTime: show.currentTime,
     currentTimeFormatted: show.formattedTime,
     duration: show.duration,
     durationFormatted: show.formattedDuration,
     progressPercent: show.progressPercent || 0,
+    status: show.status || "",
     sceneAnchor: show.sceneAnchor || "",
     url: show.url,
     updatedAt: new Date(show.lastUpdated || now).toISOString()
@@ -346,6 +404,7 @@ async function syncShowToGoogleSheets(show, force = false) {
         tracker_shows[show.id].lastSyncedAt = now;
         tracker_shows[show.id].syncStatus = "synced";
         tracker_shows[show.id].syncError = null;
+        delete tracker_shows[show.id].previousMediaType;
         await chrome.storage.local.set({ tracker_shows });
       }
     });
@@ -529,11 +588,12 @@ async function handleVideoUpdate(message, sender) {
     pageUrl,
     metadata.domTitle,
     metadata.domEpisode,
-    override
+    override,
+    metadata.domMediaType
   );
 
-  // If not recognized as a series/episode and no manual override, do not auto-pollute
-  if (!parsed.isSeries && !override) {
+  // If not recognized as a series/episode or movie and no manual override, do not auto-pollute
+  if (!parsed.isTrackable && !override) {
     return;
   }
 
@@ -543,11 +603,15 @@ async function handleVideoUpdate(message, sender) {
   const updatedShow = await withShowsLock(async () => {
     const { tracker_shows = {} } = await chrome.storage.local.get("tracker_shows");
     const existingShow = tracker_shows[parsed.showId] || {};
+    const prevType = existingShow.mediaType && existingShow.mediaType !== parsed.mediaType
+      ? existingShow.mediaType
+      : (existingShow.previousMediaType || "");
 
     const nextShow = {
       ...existingShow,
       id: parsed.showId,
       title: parsed.showTitle,
+      mediaType: parsed.mediaType,
       season: parsed.season,
       seasonString: parsed.seasonString,
       episode: parsed.episode,
@@ -561,6 +625,7 @@ async function handleVideoUpdate(message, sender) {
       url: pageUrl,
       lastUpdated: Date.now()
     };
+    if (prevType) nextShow.previousMediaType = prevType;
 
     tracker_shows[parsed.showId] = nextShow;
     await chrome.storage.local.set({ tracker_shows });
@@ -587,7 +652,8 @@ async function checkResumeStatus(message, sender) {
     message.url,
     message.domTitle,
     message.domEpisode,
-    override
+    override,
+    message.domMediaType
   );
 
   const { tracker_shows = {} } = await chrome.storage.local.get("tracker_shows");
@@ -660,8 +726,38 @@ async function runStoredShowsCleanup() {
   });
 }
 
+async function runMovieMigrationV130() {
+  await withShowsLock(async () => {
+    const { tracker_migration_v130_done, tracker_shows = {} } = await chrome.storage.local.get([
+      "tracker_migration_v130_done",
+      "tracker_shows"
+    ]);
+    if (tracker_migration_v130_done) return;
+    let changed = false;
+    for (const show of Object.values(tracker_shows)) {
+      if (!show) continue;
+      if (isMovieUrl(show.url) && show.mediaType !== "movie") {
+        show.previousMediaType = show.mediaType || "series";
+        show.mediaType = "movie";
+        show.season = null;
+        show.seasonString = "—";
+        show.episode = "Movie";
+        show.episodeNum = null;
+        show.syncStatus = "pending";
+        changed = true;
+      } else if (!show.mediaType) {
+        show.mediaType = "series";
+        changed = true;
+      }
+    }
+    const updates = { tracker_migration_v130_done: true };
+    if (changed) updates.tracker_shows = tracker_shows;
+    await chrome.storage.local.set(updates);
+  });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  runStoredShowsCleanup();
+  runStoredShowsCleanup().then(() => runMovieMigrationV130());
 });
 
 // Main message router
@@ -826,15 +922,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "SAVE_MANUAL_OVERRIDE") {
     (async () => {
       const { tracker_overrides = {} } = await chrome.storage.local.get("tracker_overrides");
+      const mediaType = message.mediaType === "movie" ? "movie" : "series";
       const entry = {
         title: message.title,
-        season: message.season,
-        episode: message.episode,
-        episodeNum: message.episodeNum
+        mediaType: mediaType,
+        season: mediaType === "movie" ? null : message.season,
+        episode: mediaType === "movie" ? "Movie" : message.episode,
+        episodeNum: mediaType === "movie" ? null : message.episodeNum
       };
       tracker_overrides[message.url] = entry;
-      const key = overrideKey(message.url);
-      if (key) tracker_overrides[key] = entry;
+      if (mediaType === "series") {
+        const key = overrideKey(message.url);
+        if (key) tracker_overrides[key] = entry;
+      }
       await chrome.storage.local.set({ tracker_overrides });
       if (message.tabId) {
         chrome.tabs.sendMessage(message.tabId, { type: "REQUEST_PROGRESS_REPORT" }, () => {

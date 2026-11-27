@@ -4,8 +4,14 @@
 
 let allShows = {};
 let currentFilter = "watching";
+let currentMediaFilter = "all";
+let manualMediaType = "series";
 let searchQuery = "";
 let sheetsWebhookUrl = "";
+
+function isMovieShow(show) {
+  return show && (show.mediaType === "movie" || String(show.episode || "").toLowerCase() === "movie");
+}
 
 // Time formatting helper
 function formatRelativeTime(timestamp) {
@@ -100,17 +106,33 @@ function render() {
   document.getElementById("count-watching").textContent = watchingCount;
   document.getElementById("count-completed").textContent = completedCount;
 
-  // Filter shows
-  const filtered = shows.filter((show) => {
+  // Status-filtered list (used for media type chip counters)
+  const statusFiltered = shows.filter((show) => {
     if (currentFilter === "watching" && show.status === "completed") return false;
     if (currentFilter === "completed" && show.status !== "completed") return false;
+    return true;
+  });
+
+  const seriesCount = statusFiltered.filter((s) => !isMovieShow(s)).length;
+  const movieCount = statusFiltered.filter((s) => isMovieShow(s)).length;
+  const seriesCountEl = document.getElementById("count-series");
+  const moviesCountEl = document.getElementById("count-movies");
+  if (seriesCountEl) seriesCountEl.textContent = seriesCount;
+  if (moviesCountEl) moviesCountEl.textContent = movieCount;
+
+  // Filter shows by status, media type, and search
+  const filtered = statusFiltered.filter((show) => {
+    const movie = isMovieShow(show);
+    if (currentMediaFilter === "series" && movie) return false;
+    if (currentMediaFilter === "movie" && !movie) return false;
 
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       const matchTitle = (show.title || "").toLowerCase().includes(q);
       const matchEp = (show.episode || "").toLowerCase().includes(q);
       const matchAnchor = (show.sceneAnchor || "").toLowerCase().includes(q);
-      return matchTitle || matchEp || matchAnchor;
+      const matchType = (movie ? "movie" : "series").includes(q);
+      return matchTitle || matchEp || matchAnchor || matchType;
     }
 
     return true;
@@ -151,10 +173,15 @@ function render() {
         ? `<span class="sync-tag sync-error" title="${escapeHtml(show.syncError || "Sync failed")}">⚠ Sync failed</span>`
         : "";
 
+    const isMovie = isMovieShow(show);
+    const badgeClass = isMovie ? "episode-tag movie-tag" : "episode-tag";
+    const badgeText = isMovie ? "🎬 Movie" : (show.episode || "Ep 1");
+    const badgeTitle = isMovie ? "Click to switch to Series" : "Click to switch to Movie";
+
     card.innerHTML = `
       <div class="card-header">
         <span class="show-title" title="${escapeHtml(show.title)}">${escapeHtml(show.title)}</span>
-        <span class="episode-tag">${escapeHtml(show.episode || "Ep 1")}</span>
+        <span class="${badgeClass}" data-id="${show.id}" title="${badgeTitle}">${escapeHtml(badgeText)}</span>
       </div>
 
       <div class="progress-section">
@@ -278,6 +305,42 @@ function attachCardListeners() {
     });
   });
 
+  // Toggle Series / Movie by clicking the badge
+  document.querySelectorAll(".episode-tag").forEach((tag) => {
+    tag.addEventListener("click", async () => {
+      const showId = tag.dataset.id;
+      const show = allShows[showId];
+      if (!show) return;
+
+      const currentlyMovie = isMovieShow(show);
+      const nextType = currentlyMovie ? "series" : "movie";
+      const updates =
+        nextType === "movie"
+          ? {
+              mediaType: "movie",
+              previousMediaType: "series",
+              season: null,
+              seasonString: "—",
+              episode: "Movie",
+              episodeNum: null,
+              syncStatus: "pending"
+            }
+          : {
+              mediaType: "series",
+              previousMediaType: "movie",
+              episode: "Episode 1",
+              episodeNum: 1,
+              syncStatus: "pending"
+            };
+
+      await updateShow(showId, updates);
+      if (sheetsWebhookUrl) {
+        chrome.runtime.sendMessage({ type: "SYNC_SHOW_TO_SHEETS", showId: showId });
+      }
+      showToast(nextType === "movie" ? `🎬 Marked "${show.title}" as Movie` : `📺 Marked "${show.title}" as Series`);
+    });
+  });
+
   // Delete show
   document.querySelectorAll(".btn-delete").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -320,18 +383,20 @@ async function deleteShow(showId) {
 // Generate Markdown Table representation for Obsidian Vault
 function generateMarkdown() {
   const shows = Object.values(allShows);
-  if (shows.length === 0) return "# TV Series Watchlist\n\nNo shows currently tracked.\n";
+  if (shows.length === 0) return "# Watchlist\n\nNo series or movies currently tracked.\n";
 
-  const watching = shows.filter((s) => s.status !== "completed");
-  const completed = shows.filter((s) => s.status === "completed");
+  const series = shows.filter((s) => !isMovieShow(s));
+  const movies = shows.filter((s) => isMovieShow(s));
+  const watchingSeries = series.filter((s) => s.status !== "completed");
+  const completedSeries = series.filter((s) => s.status === "completed");
 
-  let md = "# TV Series Tracker\n\n";
+  let md = "# Stream Progress Tracker\n\n";
 
-  md += "## Currently Watching\n\n";
-  if (watching.length > 0) {
+  md += "## Series — Currently Watching\n\n";
+  if (watchingSeries.length > 0) {
     md += "| Show | Season | Episode | Progress | Scene Anchor | Resume Link | Updated |\n";
     md += "| :--- | :---: | :---: | :---: | :--- | :---: | :---: |\n";
-    watching.forEach((s) => {
+    watchingSeries.forEach((s) => {
       const season = s.seasonString || (s.season ? `S${String(s.season).padStart(2, "0")}` : "—");
       const anchor = s.sceneAnchor ? s.sceneAnchor.replace(/\|/g, "-") : "—";
       const link = s.url ? `[Resume](${s.url})` : "—";
@@ -339,17 +404,30 @@ function generateMarkdown() {
       md += `| **${s.title}** | ${season} | ${s.episode} | \`${s.formattedTime} / ${s.formattedDuration}\` (${s.progressPercent}%) | ${anchor} | ${link} | ${date} |\n`;
     });
   } else {
-    md += "*No active shows.* \n";
+    md += "*No active series.*\n";
   }
 
-  if (completed.length > 0) {
-    md += "\n## Completed\n\n";
+  if (completedSeries.length > 0) {
+    md += "\n## Series — Completed\n\n";
     md += "| Show | Season | Final Episode | Completed Date |\n";
     md += "| :--- | :---: | :---: | :---: |\n";
-    completed.forEach((s) => {
+    completedSeries.forEach((s) => {
       const season = s.seasonString || (s.season ? `S${String(s.season).padStart(2, "0")}` : "—");
       const date = new Date(s.lastUpdated || Date.now()).toISOString().split("T")[0];
       md += `| **${s.title}** | ${season} | ${s.episode} | ${date} |\n`;
+    });
+  }
+
+  if (movies.length > 0) {
+    md += "\n## Movies\n\n";
+    md += "| Movie | Progress | Status | Scene Anchor | Resume Link | Updated |\n";
+    md += "| :--- | :---: | :---: | :--- | :---: | :---: |\n";
+    movies.forEach((m) => {
+      const anchor = m.sceneAnchor ? m.sceneAnchor.replace(/\|/g, "-") : "—";
+      const link = m.url ? `[Resume](${m.url})` : "—";
+      const status = m.status === "completed" ? "Completed" : "Watching";
+      const date = new Date(m.lastUpdated || Date.now()).toISOString().split("T")[0];
+      md += `| **${m.title}** | \`${m.formattedTime} / ${m.formattedDuration}\` (${m.progressPercent}%) | ${status} | ${anchor} | ${link} | ${date} |\n`;
     });
   }
 
@@ -460,6 +538,26 @@ document.getElementById("btn-sync-all").addEventListener("click", async () => {
   }
 });
 
+// Set manual track media type UI state
+function setManualMediaType(type) {
+  manualMediaType = type === "movie" ? "movie" : "series";
+  document.querySelectorAll("#manual-type-toggle .type-toggle-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.type === manualMediaType);
+  });
+  const seriesFields = document.getElementById("manual-series-fields");
+  const titleInput = document.getElementById("manual-title-input");
+  if (seriesFields) seriesFields.classList.toggle("hidden", manualMediaType === "movie");
+  if (titleInput) {
+    titleInput.placeholder = manualMediaType === "movie"
+      ? "Movie Title (e.g. The 40 Year-Old Virgin)"
+      : "Series Title (e.g. Shogun)";
+  }
+}
+
+document.querySelectorAll("#manual-type-toggle .type-toggle-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setManualMediaType(btn.dataset.type));
+});
+
 // Manual "Track Current Tab" Toggle & Handler
 document.getElementById("btn-track-current").addEventListener("click", async () => {
   const panel = document.getElementById("manual-track-panel");
@@ -470,6 +568,11 @@ document.getElementById("btn-track-current").addEventListener("click", async () 
     if (tab) {
       chrome.tabs.sendMessage(tab.id, { type: "GET_PAGE_METADATA" }, (response) => {
         if (response) {
+          if (response.domMediaType === "movie") {
+            setManualMediaType("movie");
+          } else {
+            setManualMediaType("series");
+          }
           if (response.domTitle) {
             document.getElementById("manual-title-input").value = response.domTitle;
           } else if (response.rawTitle) {
@@ -496,30 +599,35 @@ document.getElementById("btn-save-manual").addEventListener("click", async () =>
   }
 
   const title = document.getElementById("manual-title-input").value.trim();
-  const season = parseInt(document.getElementById("manual-season-input").value, 10) || null;
+  const season = manualMediaType === "movie" ? null : (parseInt(document.getElementById("manual-season-input").value, 10) || null);
   const epText = document.getElementById("manual-episode-input").value.trim();
 
   if (!title) {
-    showToast("Please enter a show title");
+    showToast(manualMediaType === "movie" ? "Please enter a movie title" : "Please enter a show title");
     return;
   }
 
-  const episodeString = epText || "Episode 1";
+  const episodeString = manualMediaType === "movie" ? "Movie" : (epText || "Episode 1");
   const epNumMatch = epText.match(/\d+/);
-  const episodeNum = epNumMatch ? parseInt(epNumMatch[0], 10) : null;
+  const episodeNum = manualMediaType === "movie" ? null : (epNumMatch ? parseInt(epNumMatch[0], 10) : null);
 
   await chrome.runtime.sendMessage({
     type: "SAVE_MANUAL_OVERRIDE",
     tabId: tab.id,
     url: tab.url,
     title: title,
+    mediaType: manualMediaType,
     season: season,
     episode: episodeString,
     episodeNum: episodeNum
   });
 
   document.getElementById("manual-track-panel").classList.add("hidden");
-  showToast(`🎯 Tracking "${title} ${episodeString}" on current tab!`);
+  showToast(
+    manualMediaType === "movie"
+      ? `🎬 Tracking movie "${title}" on current tab!`
+      : `🎯 Tracking "${title} ${episodeString}" on current tab!`
+  );
 });
 
 // Copy Markdown to clipboard
@@ -560,6 +668,16 @@ document.querySelectorAll(".tab").forEach((tab) => {
     document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
     tab.classList.add("active");
     currentFilter = tab.dataset.filter;
+    render();
+  });
+});
+
+// Media type filter chips
+document.querySelectorAll(".type-chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    document.querySelectorAll(".type-chip").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    currentMediaFilter = chip.dataset.type;
     render();
   });
 });

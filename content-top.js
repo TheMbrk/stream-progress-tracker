@@ -11,10 +11,41 @@
   // Blacklist social media & short-video platforms
   if (isNoiseUrl(window.location.href)) return;
 
+  // True when the current page URL clearly points to a movie (not a series/episode)
+  function isMoviePageUrl(url) {
+    try {
+      const parsed = new URL(url);
+      const path = parsed.pathname.toLowerCase();
+      if (/\/(?:tv|series|shows?|anime|episodes?)(?:\/|$)/.test(path)) return false;
+      if (/(?:^|\/)(?:movies?|films?|watch-movie)(?:\/|$)/.test(path)) return true;
+      const typeParam = (parsed.searchParams.get("type") || parsed.searchParams.get("media") || "").toLowerCase();
+      if (typeParam === "movie" || typeParam === "film") return true;
+    } catch (e) {
+      // ignore invalid URL
+    }
+    return false;
+  }
+
   // Scrape rich metadata from common streaming site DOM structures
   function scrapeDomMetadata() {
     let domTitle = "";
     let domEpisode = "";
+    let domMediaType = "";
+
+    const urlIsMovie = isMoviePageUrl(window.location.href);
+    if (urlIsMovie) {
+      domMediaType = "movie";
+    }
+
+    // Check explicit movie/TV metadata tags in the DOM
+    if (!domMediaType) {
+      const ogType = document.querySelector("meta[property='og:type']")?.getAttribute("content") || "";
+      if (/^video\.movie$/i.test(ogType.trim())) {
+        domMediaType = "movie";
+      } else if (/^video\.(?:episode|tv_show)$/i.test(ogType.trim())) {
+        domMediaType = "series";
+      }
+    }
 
     // 1. Check common show title headings & breadcrumbs
     const titleSelectors = [
@@ -39,36 +70,48 @@
       }
     }
 
-    // 2. Check active episode buttons / items
-    const epSelectors = [
-      ".episodes .active",
-      ".ep-item.active",
-      ".ssl-item.active",
-      "[data-number].active",
-      "button.btn-episode.active",
-      "a.active[title*='Episode']",
-      "a.active[data-number]",
-      ".episodes-ul li.active",
-      "li.active a[href*='ep-']"
-    ];
+    // 2. Check active episode buttons / items (skip on explicit movie pages so server "1" buttons aren't read as Episode 1)
+    if (!urlIsMovie && domMediaType !== "movie") {
+      const epSelectors = [
+        ".episodes .active",
+        ".ep-item.active",
+        ".ssl-item.active",
+        "[data-number].active",
+        "button.btn-episode.active",
+        "a.active[title*='Episode']",
+        "a.active[data-number]",
+        ".episodes-ul li.active",
+        "li.active a[href*='ep-']"
+      ];
 
-    for (const sel of epSelectors) {
-      const el = document.querySelector(sel);
-      if (el) {
-        const dataNum = el.getAttribute("data-number") || el.getAttribute("data-k");
-        if (dataNum && /^\d+$/.test(dataNum)) {
-          domEpisode = `Episode ${dataNum}`;
-          break;
-        }
-        const text = el.textContent.trim();
-        if (/(?:Episode|Ep)\s*\d+/i.test(text) || /^\d+$/.test(text)) {
-          domEpisode = /^\d+$/.test(text) ? `Episode ${text}` : text;
-          break;
+      for (const sel of epSelectors) {
+        const el = document.querySelector(sel);
+        if (el) {
+          const dataNum = el.getAttribute("data-number") || el.getAttribute("data-k");
+          if (dataNum && /^\d+$/.test(dataNum)) {
+            domEpisode = `Episode ${dataNum}`;
+            break;
+          }
+          const text = el.textContent.trim();
+          if (/(?:Episode|Ep)\s*\d+/i.test(text) || /^\d+$/.test(text)) {
+            domEpisode = /^\d+$/.test(text) ? `Episode ${text}` : text;
+            break;
+          }
         }
       }
     }
 
-    return { domTitle, domEpisode };
+    // If DOM shows a breadcrumb/badge explicitly saying Movies/Movie and no episode was found
+    if (!domMediaType && !domEpisode) {
+      const crumbText = Array.from(document.querySelectorAll(".breadcrumb a, .breadcrumb li, .type, .media-type"))
+        .map((el) => el.textContent.trim())
+        .join(" ");
+      if (/\bMovies?\b/i.test(crumbText) && !/\b(?:TV|Series|Anime|Shows?)\b/i.test(crumbText)) {
+        domMediaType = "movie";
+      }
+    }
+
+    return { domTitle, domEpisode, domMediaType };
   }
 
   let lastCheckedUrl = "";
@@ -106,13 +149,14 @@
       if (document.hidden || window.location.href !== currentUrl) return;
       shownWhileVisibleForUrl = currentUrl;
       try {
-        const { domTitle, domEpisode } = scrapeDomMetadata();
+        const { domTitle, domEpisode, domMediaType } = scrapeDomMetadata();
         const response = await chrome.runtime.sendMessage({
           type: "CHECK_RESUME",
           rawTitle: document.title,
           url: window.location.href,
           domTitle: domTitle,
-          domEpisode: domEpisode
+          domEpisode: domEpisode,
+          domMediaType: domMediaType
         });
 
         if (response && response.canResume && response.show) {
@@ -147,12 +191,13 @@
   // Respond to metadata queries from popup
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "GET_PAGE_METADATA") {
-      const { domTitle, domEpisode } = scrapeDomMetadata();
+      const { domTitle, domEpisode, domMediaType } = scrapeDomMetadata();
       sendResponse({
         url: window.location.href,
         rawTitle: document.title,
         domTitle: domTitle,
-        domEpisode: domEpisode
+        domEpisode: domEpisode,
+        domMediaType: domMediaType
       });
       return true;
     }
@@ -263,7 +308,9 @@
     const pill = document.createElement("div");
     pill.className = "pill";
 
-    const episodeStr = show.episode ? ` • ${show.episode}` : "";
+    const episodeStr = show.mediaType === "movie"
+      ? " • Movie"
+      : (show.episode ? ` • ${show.episode}` : "");
     const anchorStr = show.sceneAnchor ? ` ("${show.sceneAnchor}")` : "";
 
     pill.innerHTML = `

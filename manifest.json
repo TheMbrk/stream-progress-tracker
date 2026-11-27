@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Stream Progress Tracker",
-  "version": "1.2.2",
-  "description": "Auto-tracks episode progress & timestamps on streaming sites with two-way Google Sheets sync, anti-reels filter, and 1-click resume across devices.",
+  "version": "1.3.0",
+  "description": "Auto-tracks TV series, anime, and movie progress & timestamps on streaming sites with two-way Google Sheets sync, anti-reels filter, and 1-click resume across devices.",
   "permissions": [
     "storage",
     "tabs"
