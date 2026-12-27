@@ -8,6 +8,9 @@ let currentMediaFilter = "all";
 let manualMediaType = "series";
 let searchQuery = "";
 let sheetsWebhookUrl = "";
+let editingShowId = null; // card open in ✏️ edit mode
+let editDraft = null; // what Mark has typed there so far (survives re-renders)
+let tabStatusTimer = null;
 
 function isMovieShow(show) {
   return show && (show.mediaType === "movie" || String(show.episode || "").toLowerCase() === "movie");
@@ -38,16 +41,23 @@ function showToast(message) {
 }
 
 // Load settings and shows from chrome storage
-async function loadData() {
+async function loadData(options = {}) {
+  const isInitial = Boolean(options && options.initial);
   const data = await chrome.storage.local.get([
     "tracker_shows",
     "sheets_webhook_url",
     "minDurationSeconds",
-    "lastSheetsPullAt"
+    "lastSheetsPullAt",
+    "auto_track_video_sites",
+    "tracker_ignored_sites"
   ]);
 
   allShows = data.tracker_shows || {};
   sheetsWebhookUrl = data.sheets_webhook_url || "";
+
+  const autoTrackBox = document.getElementById("auto-track-video-sites");
+  if (autoTrackBox) autoTrackBox.checked = Boolean(data.auto_track_video_sites);
+  renderIgnoredSites(data.tracker_ignored_sites || []);
 
   // Update Settings UI values
   const urlInput = document.getElementById("sheets-url-input");
@@ -61,22 +71,31 @@ async function loadData() {
   updateSheetsBadge();
   render();
 
-  // If sheets connected: auto-pull if local list is empty (e.g. freshly installed on another PC)
-  // or if more than 60s since last pull
-  const now = Date.now();
-  const lastPull = data.lastSheetsPullAt || 0;
-  const isShowsEmpty = Object.keys(allShows).length === 0;
+  if (!isInitial) return;
 
-  if (sheetsWebhookUrl && (isShowsEmpty || now - lastPull > 60000)) {
-    chrome.runtime.sendMessage({ type: "PULL_FROM_SHEETS" }, (res) => {
-      if (res && res.success && (res.added > 0 || res.updated > 0 || isShowsEmpty)) {
-        chrome.storage.local.get(["tracker_shows"], (freshData) => {
-          allShows = freshData.tracker_shows || {};
+  // 1. Ask open streaming tabs for their live right-now <video> timestamp so the popup is never 8s stale
+  chrome.runtime.sendMessage({ type: "FLUSH_OPEN_TABS", forceSync: false }, (flushRes) => {
+    if (chrome.runtime.lastError) return;
+    if (flushRes && flushRes.success && flushRes.shows) {
+      allShows = flushRes.shows;
+      render();
+    }
+
+    // 2. Auto-pull from Google Sheets if local list is empty or >60s since last pull
+    const now = Date.now();
+    const lastPull = data.lastSheetsPullAt || 0;
+    const isShowsEmpty = Object.keys(allShows).length === 0;
+
+    if (sheetsWebhookUrl && (isShowsEmpty || now - lastPull > 60000)) {
+      chrome.runtime.sendMessage({ type: "PULL_FROM_SHEETS" }, (res) => {
+        if (chrome.runtime.lastError) return;
+        if (res && res.success && res.shows) {
+          allShows = res.shows;
           render();
-        });
-      }
-    });
-  }
+        }
+      });
+    }
+  });
 }
 
 // Update Google Sheets Connection Badge
@@ -93,8 +112,102 @@ function updateSheetsBadge() {
   }
 }
 
-// Render cards
+// Re-render without jumping: live progress updates re-draw the list every few seconds.
 function render() {
+  const scroller = document.scrollingElement || document.documentElement;
+  const saved = { body: document.body.scrollTop, root: scroller.scrollTop };
+  captureEditDraft();
+  renderList();
+  document.body.scrollTop = saved.body;
+  scroller.scrollTop = saved.root;
+}
+
+// ✏️ edit form helpers
+function readEditForm(form) {
+  return {
+    id: form.dataset.id,
+    title: form.querySelector(".edit-title").value,
+    mediaType: form.querySelector(".edit-type").value,
+    season: form.querySelector(".edit-season").value,
+    episodeNum: form.querySelector(".edit-episode").value,
+    url: form.querySelector(".edit-url").value
+  };
+}
+
+function captureEditDraft() {
+  const form = document.querySelector(".edit-form");
+  if (form) editDraft = readEditForm(form);
+}
+
+function editFormHtml(show) {
+  const d =
+    editDraft && editDraft.id === show.id
+      ? editDraft
+      : {
+          title: show.title || "",
+          mediaType: isMovieShow(show) ? "movie" : "series",
+          season: show.season || "",
+          episodeNum: show.episodeNum || "",
+          url: show.url || ""
+        };
+  const movie = d.mediaType === "movie";
+  return `
+    <div class="edit-form" data-id="${escapeHtml(show.id)}">
+      <div class="edit-form-title">✏️ Edit</div>
+      <input type="text" class="edit-title" value="${escapeHtml(String(d.title))}" placeholder="Title" />
+      <div class="edit-row">
+        <select class="edit-type" aria-label="Series or movie">
+          <option value="series"${movie ? "" : " selected"}>📺 Series</option>
+          <option value="movie"${movie ? " selected" : ""}>🎬 Movie</option>
+        </select>
+        <input type="number" class="edit-season${movie ? " hidden" : ""}" min="1" placeholder="Season" title="Season" aria-label="Season" value="${escapeHtml(String(d.season))}" />
+        <input type="number" class="edit-episode${movie ? " hidden" : ""}" min="1" placeholder="Episode" title="Episode" aria-label="Episode" value="${escapeHtml(String(d.episodeNum))}" />
+      </div>
+      <input type="url" class="edit-url" value="${escapeHtml(String(d.url))}" placeholder="Resume link (https://...)" title="Resume link" aria-label="Resume link" />
+      <div class="edit-actions">
+        <button class="btn btn-secondary btn-edit-cancel">Cancel</button>
+        <button class="btn btn-primary btn-edit-save">Save</button>
+      </div>
+    </div>
+  `;
+}
+
+function closeEdit() {
+  editingShowId = null;
+  editDraft = null;
+  render();
+}
+
+async function saveEdit(form) {
+  const draft = readEditForm(form);
+  const saveBtn = form.querySelector(".btn-edit-save");
+  saveBtn.disabled = true;
+  const res = await chrome.runtime.sendMessage({
+    type: "EDIT_SHOW",
+    showId: draft.id,
+    edits: {
+      title: draft.title,
+      mediaType: draft.mediaType,
+      season: draft.season,
+      episodeNum: draft.episodeNum,
+      url: draft.url
+    }
+  });
+  if (!res || !res.success) {
+    saveBtn.disabled = false;
+    showToast((res && res.reason) || "Couldn't save the edit");
+    return;
+  }
+  editingShowId = null;
+  editDraft = null;
+  allShows = res.shows || allShows;
+  render();
+  const synced = res.sync && res.sync.success;
+  showToast(sheetsWebhookUrl && !synced ? "✏️ Saved locally — Sheet sync failed, will retry" : "✏️ Saved");
+}
+
+// Render cards
+function renderList() {
   const listEl = document.getElementById("shows-list");
   listEl.innerHTML = "";
 
@@ -164,13 +277,26 @@ function render() {
     card.className = "show-card";
     card.dataset.id = show.id;
 
+    if (show.id === editingShowId) {
+      card.classList.add("editing");
+      card.innerHTML = editFormHtml(show);
+      listEl.appendChild(card);
+      return;
+    }
+
     const isCompleted = show.status === "completed";
-    const percent = Math.min(100, show.progressPercent || 0);
+    const computedPercent =
+      show.duration > 0 && show.currentTime > 0
+        ? Math.min(100, Math.round((show.currentTime / show.duration) * 100))
+        : 0;
+    const percent = Math.min(100, show.progressPercent > 0 ? show.progressPercent : computedPercent);
     const syncTag =
       show.syncStatus === "synced"
         ? `<span class="sync-tag" title="Synced to Google Sheet">✓ Synced</span>`
         : show.syncStatus === "error"
         ? `<span class="sync-tag sync-error" title="${escapeHtml(show.syncError || "Sync failed")}">⚠ Sync failed</span>`
+        : sheetsWebhookUrl && show.syncStatus === "pending"
+        ? `<span class="sync-tag sync-pending" title="Saved locally — syncs to Sheet on pause or every 3m">• Local</span>`
         : "";
 
     const isMovie = isMovieShow(show);
@@ -178,9 +304,19 @@ function render() {
     const badgeText = isMovie ? "🎬 Movie" : (show.episode || "Ep 1");
     const badgeTitle = isMovie ? "Click to switch to Series" : "Click to switch to Movie";
 
+    // Series hit 90%: the episode is done but the show stays in Watching until ✓ Done.
+    const episodeDone = !isMovie && !isCompleted && Boolean(show.episodeCompleted);
+    const epDonePill = episodeDone ? `<span class="ep-done-pill" title="This episode was watched to 90%+">Ep Done</span>` : "";
+    const nextEpButton =
+      !isMovie && !isCompleted
+        ? `<button class="btn btn-secondary btn-next-ep${episodeDone ? " ready" : ""}" data-id="${show.id}" title="Move to the next episode at 00:00">+1 Ep</button>`
+        : "";
+
     card.innerHTML = `
       <div class="card-header">
         <span class="show-title" title="${escapeHtml(show.title)}">${escapeHtml(show.title)}</span>
+        <button class="card-edit-btn btn-edit" data-id="${escapeHtml(show.id)}" title="Edit title, type, season, episode and resume link">✏️</button>
+        ${epDonePill}
         <span class="${badgeClass}" data-id="${show.id}" title="${badgeTitle}">${escapeHtml(badgeText)}</span>
       </div>
 
@@ -212,6 +348,7 @@ function render() {
           <button class="btn btn-primary btn-resume" data-url="${escapeHtml(show.url || "")}">
             ▶ Resume
           </button>
+          ${nextEpButton}
           ${
             sheetsWebhookUrl
               ? `<button class="btn btn-secondary btn-sync-card" data-id="${show.id}" title="Sync this show to Google Sheets">
@@ -239,13 +376,62 @@ function render() {
 
 // Attach event listeners to card interactive elements
 function attachCardListeners() {
-  // Resume button
+  // Resume: focuses the tab if that page is already open, otherwise opens it
   document.querySelectorAll(".btn-resume").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const url = btn.dataset.url;
-      if (url) {
-        chrome.tabs.create({ url: url });
+      if (!url) {
+        showToast("No resume link saved for this show");
+        return;
       }
+      const res = await chrome.runtime.sendMessage({ type: "OPEN_RESUME", url });
+      if (!res || !res.success) showToast((res && res.reason) || "Couldn't open the link");
+    });
+  });
+
+  // ✏️ edit
+  document.querySelectorAll(".btn-edit").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      editingShowId = btn.dataset.id;
+      editDraft = null;
+      render();
+      const input = document.querySelector(".edit-form .edit-title");
+      if (input) input.focus();
+    });
+  });
+
+  const editForm = document.querySelector(".edit-form");
+  if (editForm) {
+    editForm.querySelector(".edit-type").addEventListener("change", (e) => {
+      const movie = e.target.value === "movie";
+      editForm.querySelector(".edit-season").classList.toggle("hidden", movie);
+      editForm.querySelector(".edit-episode").classList.toggle("hidden", movie);
+    });
+    editForm.querySelector(".btn-edit-cancel").addEventListener("click", closeEdit);
+    editForm.querySelector(".btn-edit-save").addEventListener("click", () => saveEdit(editForm));
+    editForm.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.tagName === "INPUT") saveEdit(editForm);
+    });
+  }
+
+  // +1 Ep: next episode at 00:00, synced right away
+  document.querySelectorAll(".btn-next-ep").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const res = await chrome.runtime.sendMessage({ type: "ADVANCE_EPISODE", showId: btn.dataset.id });
+      if (!res || !res.success) {
+        btn.disabled = false;
+        showToast(`Couldn't advance: ${(res && (res.reason || res.error)) || "unknown error"}`);
+        return;
+      }
+      allShows = res.shows || allShows;
+      render();
+      const synced = res.sync && res.sync.success;
+      showToast(
+        sheetsWebhookUrl && !synced
+          ? `▶ Now on ${res.show.episode} (saved locally — Sheet sync failed, will retry)`
+          : `▶ Now on ${res.show.episode}`
+      );
     });
   });
 
@@ -273,12 +459,15 @@ function attachCardListeners() {
     const saveAnchor = async () => {
       const showId = input.dataset.id;
       const text = input.value.trim();
-      await updateShow(showId, { sceneAnchor: text });
+      const previous = ((allShows[showId] && allShows[showId].sceneAnchor) || "").trim();
+      if (text === previous) return; // unchanged: no write, no sync
+      // Emptying a saved anchor is a real clear: the Sheet's copy is blanked too.
+      await updateShow(showId, { sceneAnchor: text, clearAnchorPending: !text });
       // If sheets connected, push updated anchor
       if (sheetsWebhookUrl) {
         chrome.runtime.sendMessage({ type: "SYNC_SHOW_TO_SHEETS", showId: showId });
       }
-      showToast("Anchor saved!");
+      showToast(text ? "Anchor saved!" : "Anchor cleared");
     };
 
     input.addEventListener("blur", saveAnchor);
@@ -485,13 +674,22 @@ document.getElementById("btn-save-sheets").addEventListener("click", async () =>
     updateSheetsBadge();
     statusEl.innerHTML = "<span style='color: #a5b4fc;'>✓ Connected! Syncing shows from Google Sheet...</span>";
 
+    // The script reports its version from 1.4.0 on; an older one still works but lacks the lock,
+    // ping and batch sync until it is redeployed.
+    const versionNote = res.scriptVersion
+      ? ` · Apps Script v${escapeHtml(res.scriptVersion)}`
+      : "";
+    const outdatedNote = res.scriptVersion
+      ? ""
+      : "<br><span style='color: #fbbf24;'>⚠ This Apps Script is older than v1.4.0. Paste the new google-apps-script.js, then Deploy → Manage deployments → New version.</span>";
+
     // Immediate pull to load all shows and timestamps from the cloud
     const pullRes = await chrome.runtime.sendMessage({ type: "PULL_FROM_SHEETS" });
     if (pullRes && pullRes.success) {
-      statusEl.innerHTML = `<span style='color: #34d399;'>✓ Connected & Synced! (${pullRes.total} shows loaded)</span>`;
+      statusEl.innerHTML = `<span style='color: #34d399;'>✓ Connected & Synced! (${pullRes.total} shows loaded${versionNote})</span>${outdatedNote}`;
       showToast(`Connected! Synced ${pullRes.total} shows`);
     } else {
-      statusEl.innerHTML = "<span style='color: #34d399;'>✓ Connected & Saved!</span>";
+      statusEl.innerHTML = `<span style='color: #34d399;'>✓ Connected & Saved!${versionNote}</span>${outdatedNote}`;
       showToast("Google Sheets Connected!");
     }
     await loadData();
@@ -506,6 +704,66 @@ document.getElementById("min-duration-input").addEventListener("change", async (
   const seconds = minutes * 60;
   await chrome.storage.local.set({ minDurationSeconds: seconds });
   showToast(`Min video length set to ${minutes}m (Reels filtered)`);
+});
+
+// YouTube/Twitch opt-in (default off: a long podcast with "Episode 12" in its title isn't a series)
+document.getElementById("auto-track-video-sites").addEventListener("change", async (e) => {
+  await chrome.storage.local.set({ auto_track_video_sites: e.target.checked });
+  showToast(e.target.checked ? "YouTube/Twitch videos will be auto-tracked" : "YouTube/Twitch: Track Tab only");
+});
+
+// Ignored Sites list
+function renderIgnoredSites(sites) {
+  const list = document.getElementById("ignored-sites-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!sites.length) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "No ignored sites.";
+    list.appendChild(empty);
+    return;
+  }
+  sites.forEach((site) => {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = site;
+    const remove = document.createElement("button");
+    remove.textContent = "✕";
+    remove.title = `Track ${site} again`;
+    remove.addEventListener("click", () => setSiteIgnored(site, false));
+    item.append(name, remove);
+    list.appendChild(item);
+  });
+}
+
+async function setSiteIgnored(site, ignored) {
+  const res = await chrome.runtime.sendMessage({ type: "SET_SITE_IGNORED", site, ignored });
+  if (!res || !res.success) {
+    showToast((res && res.reason) || "Couldn't update Ignored Sites");
+    return null;
+  }
+  renderIgnoredSites(res.sites);
+  showToast(ignored ? `🚫 Ignoring ${res.host}` : `${res.host} will be tracked again`);
+  return res;
+}
+
+document.getElementById("btn-add-ignored-site").addEventListener("click", async () => {
+  const input = document.getElementById("ignored-site-input");
+  if (await setSiteIgnored(input.value, true)) input.value = "";
+});
+
+document.getElementById("ignored-site-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("btn-add-ignored-site").click();
+});
+
+document.getElementById("btn-ignore-current-site").addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !/^https?:/i.test(tab.url || "")) {
+    showToast("This tab isn't a website");
+    return;
+  }
+  await setSiteIgnored(tab.url, true);
 });
 
 // Sync All Shows (Two-Way Sync: Push local changes & Pull from Google Sheets)
@@ -549,8 +807,8 @@ function setManualMediaType(type) {
   if (seriesFields) seriesFields.classList.toggle("hidden", manualMediaType === "movie");
   if (titleInput) {
     titleInput.placeholder = manualMediaType === "movie"
-      ? "Movie Title (e.g. The 40 Year-Old Virgin)"
-      : "Series Title (e.g. Shogun)";
+      ? "Movie Title (e.g. The 12 Year-Old Captain)"
+      : "Series Title (e.g. Silver Thistle)";
   }
 }
 
@@ -558,34 +816,88 @@ document.querySelectorAll("#manual-type-toggle .type-toggle-btn").forEach((btn) 
   btn.addEventListener("click", () => setManualMediaType(btn.dataset.type));
 });
 
-// Manual "Track Current Tab" Toggle & Handler
-document.getElementById("btn-track-current").addEventListener("click", async () => {
-  const panel = document.getElementById("manual-track-panel");
-  panel.classList.toggle("hidden");
+// Track Tab panel, pre-filled by the same parser that tracks (title, type, season, episode)
+async function openTrackPanel() {
+  document.getElementById("manual-track-panel").classList.remove("hidden");
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab) return;
+  const prefill = await chrome.runtime.sendMessage({
+    type: "GET_TRACK_PREFILL",
+    tabId: tab.id,
+    url: tab.url || "",
+    tabTitle: tab.title || ""
+  });
+  if (!prefill) return;
+  setManualMediaType(prefill.mediaType);
+  if (prefill.title) document.getElementById("manual-title-input").value = prefill.title;
+  document.getElementById("manual-season-input").value = prefill.season || "";
+  document.getElementById("manual-episode-input").value =
+    prefill.domEpisode || (prefill.episodeNum ? String(prefill.episodeNum) : "");
+}
 
+document.getElementById("btn-track-current").addEventListener("click", () => {
+  const panel = document.getElementById("manual-track-panel");
   if (!panel.classList.contains("hidden")) {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab) {
-      chrome.tabs.sendMessage(tab.id, { type: "GET_PAGE_METADATA" }, (response) => {
-        if (response) {
-          if (response.domMediaType === "movie") {
-            setManualMediaType("movie");
-          } else {
-            setManualMediaType("series");
-          }
-          if (response.domTitle) {
-            document.getElementById("manual-title-input").value = response.domTitle;
-          } else if (response.rawTitle) {
-            document.getElementById("manual-title-input").value = response.rawTitle.split(" - ")[0].trim();
-          }
-          if (response.domEpisode) {
-            document.getElementById("manual-episode-input").value = response.domEpisode;
-          }
-        }
-      });
-    }
+    panel.classList.add("hidden");
+    return;
   }
+  openTrackPanel();
 });
+
+// One-line status of the active tab: tracking / paused / ignored / not tracking
+function scheduleTabStatusRefresh() {
+  clearTimeout(tabStatusTimer);
+  tabStatusTimer = setTimeout(refreshTabStatus, 400);
+}
+
+async function refreshTabStatus() {
+  const el = document.getElementById("tab-status");
+  if (!el) return;
+  let tab;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (e) {
+    return;
+  }
+  if (!tab) return;
+  const status = await chrome.runtime.sendMessage({ type: "GET_TAB_STATUS", tabId: tab.id, url: tab.url || "" });
+  if (!status) return;
+
+  const what = status.mediaType === "movie" ? status.title : `${status.title || ""} ${status.episode || ""}`.trim();
+  const time = status.formattedTime ? ` (${status.formattedTime})` : "";
+  const ignore = () => setSiteIgnored(tab.url, true).then(scheduleTabStatusRefresh);
+  const unignore = () => setSiteIgnored(status.ignoredEntry || status.host, false).then(scheduleTabStatusRefresh);
+  let text = "⚪ Not tracking this tab";
+  let links = [];
+  if (status.state === "tracking") text = `🟢 Tracking: ${what}${time}`;
+  else if (status.state === "paused") text = `⏸ Paused: ${what}${time}`;
+  else if (status.state === "ignored") {
+    text = `🚫 Ignored site: ${status.ignoredEntry || status.host}`;
+    links = [["Unignore", unignore]];
+  } else if (status.state === "noise") text = "⚪ Not tracked here (short-video site)";
+  else if (status.state === "optin") {
+    text = "⚪ YouTube/Twitch isn't auto-tracked";
+    links = [["Track", openTrackPanel]];
+  } else if (status.state === "idle") {
+    text = status.tagged ? "⚪ Tagged with Track Tab, waiting for the video" : "⚪ Not tracking this tab";
+    links = [["Track", openTrackPanel], ["Ignore site", ignore]];
+  }
+
+  el.innerHTML = "";
+  el.className = `tab-status state-${status.state}`;
+  const label = document.createElement("span");
+  label.className = "tab-status-text";
+  label.textContent = text;
+  label.title = text;
+  el.appendChild(label);
+  for (const [name, onClick] of links) {
+    const link = document.createElement("button");
+    link.className = "tab-status-link";
+    link.textContent = name;
+    link.addEventListener("click", onClick);
+    el.appendChild(link);
+  }
+}
 
 document.getElementById("btn-close-manual").addEventListener("click", () => {
   document.getElementById("manual-track-panel").classList.add("hidden");
@@ -611,16 +923,21 @@ document.getElementById("btn-save-manual").addEventListener("click", async () =>
   const epNumMatch = epText.match(/\d+/);
   const episodeNum = manualMediaType === "movie" ? null : (epNumMatch ? parseInt(epNumMatch[0], 10) : null);
 
-  await chrome.runtime.sendMessage({
+  const res = await chrome.runtime.sendMessage({
     type: "SAVE_MANUAL_OVERRIDE",
     tabId: tab.id,
     url: tab.url,
+    tabTitle: tab.title || "",
     title: title,
     mediaType: manualMediaType,
     season: season,
     episode: episodeString,
     episodeNum: episodeNum
   });
+  if (res && res.shows) {
+    allShows = res.shows;
+    render();
+  }
 
   document.getElementById("manual-track-panel").classList.add("hidden");
   showToast(
@@ -692,16 +1009,27 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
-// Live-update popup when another tab saves progress or finishes syncing
+// Live-update popup when another tab saves progress or finishes syncing.
+// Not while Mark is typing an anchor or editing a card: the redraw would wipe what he typed.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.tracker_shows) {
+  if (area !== "local") return;
+  if (changes.tracker_shows) {
     allShows = changes.tracker_shows.newValue || {};
     const activeEl = document.activeElement;
-    if (!activeEl || !activeEl.classList.contains("anchor-input")) {
-      render();
-    }
+    const typingAnchor = activeEl && activeEl.classList.contains("anchor-input");
+    if (!typingAnchor && !editingShowId) render();
+    scheduleTabStatusRefresh();
+  }
+  if (changes.tracker_ignored_sites) {
+    renderIgnoredSites(changes.tracker_ignored_sites.newValue || []);
+    scheduleTabStatusRefresh();
   }
 });
 
 // Initialize on popup open
-document.addEventListener("DOMContentLoaded", loadData);
+document.addEventListener("DOMContentLoaded", () => {
+  const versionEl = document.getElementById("version-label");
+  if (versionEl) versionEl.textContent = `v${chrome.runtime.getManifest().version} • Series & Movies`;
+  loadData({ initial: true });
+  refreshTabStatus();
+});

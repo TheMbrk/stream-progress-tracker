@@ -4,6 +4,69 @@ A lightweight Manifest V3 browser extension built to track TV series, anime, and
 
 ---
 
+## What's New in v1.4.1 (Data-Safety Fixes)
+
+> [!IMPORTANT]
+> **The Apps Script changed again.** Paste and redeploy it as described under v1.4.0 below, and reload the extension. **⚙️ Settings > Connect** then shows **Apps Script v1.4.1**.
+
+- 🕒 **Newer progress wins:** an update that arrives late (another PC, a retry) no longer overwrites a row with later progress.
+- 🧷 **Nothing is deleted before its replacement is saved:** moving a show between **Watching** and **Movies** writes the new row first. A movie and a series that share a name keep separate cards and rows: the second one is listed as `Name Movie` or `Name TV Series`.
+- 🔤 **Titles stay text:** a title like `3%` or one that starts with `=` no longer turns into a number or a formula, so it keeps one row.
+- 🔒 **Saved before the next sync starts:** the script commits its changes before it releases the lock, and a save that fails is reported as a failed sync.
+- 🏷️ **Better show names:** section headings like `Cast` are never the title, an episode's name in the heading loses to the show named in the URL, and site IDs and glued labels (`NameS1 Episode`) are removed. Cards and rows already saved under such a name stay as they are: rename or delete those yourself.
+- 🧪 The tests now cover the Apps Script too, against an in-memory Sheet.
+
+---
+
+## What's New in v1.4.0 (Reliable Tracking, Safer Sync, Faster Popup)
+
+> [!IMPORTANT]
+> **The Apps Script changed.** Paste the new `google-apps-script.js` into **Extensions > Apps Script**, Save, then **Deploy > Manage deployments > Edit (pencil) > Version: New version > Deploy**. Saving alone does not update the live web app. The URL stays the same. Until you redeploy, the extension still works (it falls back to one request per show), and **⚙️ Settings > Connect** warns that the script is out of date.
+
+**Tracking**
+- 📺 **One row per show:** "Show - Episode Title" (e.g. `Vexel - Lost Harbor`, `Silver Thistle - The First Spark`) folds into the show when the URL slug, TMDB-style ID or an already-tracked show proves the first part is the show. Real hyphenated titles (`Beetle-Man`, `The 12 Year-Old Captain`) and movie subtitles are kept.
+- ✅ **Series stay in Watching:** at 90% a movie is completed, but a series only marks the episode **Ep Done**; **+1 Ep** moves to the next episode at 00:00, and **✓ Done** completes the series. The Sheet's Status column is respected on pull.
+- 🔗 **Hash-routed sites:** `site/#watch/tv/{id}?s=1&e=6` style URLs are read for season, episode, movie/series and resume matching.
+- ⏩ **Resume Jump that lands:** if the player isn't ready, the jump is queued (60 s) and applied as soon as the video loads or you press Play. The pill says **Jumped to 28:43** or **Queued — click Play to jump to 28:43**. Fixed the v1.3.2 bug that kept the Resume pill from appearing on many pages.
+- 🪶 **Lighter on long pages:** no full-page DOM sweep on every page change; new videos are picked up from the change itself, and sweeps pause while a video plays.
+- 🎥 **YouTube/Twitch are opt-in:** a long video with "Episode 12" in its title is no longer auto-tracked unless you use **🎯 Track Tab** or turn on **Auto-track YouTube/Twitch** in Settings (off by default).
+- 🚫 **Ignored Sites:** a list in Settings, plus 1-click **Ignore site** for the current tab.
+
+**Sync**
+- 🔒 **One writer at a time:** the Apps Script uses a script lock, so two PCs syncing together can't create duplicate rows. A busy Sheet answers with a clear error and the show shows **⚠ Sync failed** until a retry succeeds; a failed sync never shows as synced.
+- 📦 **Batch sync:** **🔄 Sync Sheets** sends changed shows in one request.
+- ⏱ **Automatic retry:** while a show is pending or failed (or a deletion hasn't reached the Sheet), the extension retries every 5 minutes, then stops.
+- 🧪 **Connection test writes nothing:** **Connect** pings the script instead of inserting a "Connection Test" row, and shows the script version.
+- 🧹 **Cleaner Sheet:** the old movie migration ran on every request; it now runs once. Clearing a Scene Anchor clears it in the Sheet too. Resume links are limited to `http(s)` and can't break the `HYPERLINK` formula.
+
+**Popup**
+- 🟢 **Status bar** for the active tab: `🟢 Tracking: Vexel S01E03 (28:43)`, `⏸ Paused`, `🚫 Ignored site`, or `⚪ Not tracking this tab` with **Track** / **Ignore site**.
+- 🔴 **Toolbar badge:** green **●** on a tab that is being tracked, red **!** while any Sheet sync has failed.
+- ✏️ **Edit a card** (title, Series/Movie, season, episode, resume link): the Sheet row is renamed or moved in place, not duplicated.
+- ▶ **Resume** switches to the tab if that episode is already open.
+- The list keeps its scroll position while progress updates, and **🎯 Track Tab** pre-fills the season.
+
+**Developer**
+- Parsing lives in `parser.js` with tests: `node test/parser.test.js` (no dependencies).
+
+---
+
+## What's New in v1.3.2 (SPA Embed Movie & Series Detection)
+
+- 🎬 **Embedded Player Movie/Series Detection:** Reads the video frame URL (`message.frameUrl`, e.g. `/embed/movie/{id}`) and top-frame player `<iframe>` (`src` & `title`) so SPA watch pages with generic `/watch/{id}` URLs are automatically detected and tracked in the **Movies** tab without polluting YouTube or other long-form sites.
+- 🔁 **Reliable Resume Pill on Async SPAs:** Retries the resume check if an SPA is still showing a placeholder title while fetching metadata, and allows exact-URL movie resumes even before the player iframe finishes loading.
+
+---
+
+## What's New in v1.3.1 (Anti-Duplicate, Progress Repair & Remote Delete)
+
+- 🧹 **Duplicate & Placeholder Title Prevention:** Strips `Watching ` / `Now Watching ` / `Stream ` prefixes, handles `Site | Title` pipes both ways, and rejects raw URL tab titles (`site.tld/watch/...`), `<site> Player` labels, generic taglines (`Movies & TV Shows in HD Online`), and numeric-ID URL path fallbacks (`tv`, `show`, `en`).
+- 🧠 **Smarter SPA DOM Scraping:** Falls back to non-header `<h1>` headings and `og:title` meta tags when legacy streaming CSS selectors don't match modern React/Tailwind sites.
+- 📊 **Auto-Repaired Progress Percent:** Recomputes stale `0%` progress bars directly from `currentTime / duration` during normalization and popup rendering.
+- 🗑️ **Synced Card Deletion:** Clicking `✕` in the popup now deletes the row from Google Sheets (`action: "delete"`) and records a local tombstone so deleted entries never resurrect on the next pull.
+
+---
+
 ## What's New in v1.3.0 (Movie Support & Split Sheet Tabs)
 
 - 🎬 **Automatic Movie Detection:** Recognizes movie URLs (`/movie/`, `/film/`) and DOM metadata (`og:type="video.movie"`, movie breadcrumbs, `"Full Movie"` titles) so movies are tracked as **Movie** instead of defaulting to `Episode 1`.
@@ -25,7 +88,7 @@ A lightweight Manifest V3 browser extension built to track TV series, anime, and
 
 - 🔀 **Multi-Tab Tracking Fix:** Serialized `tracker_shows` storage writes with a lock so multiple open series tabs and background Google Sheets syncs never overwrite each other.
 - 🎬 **Background Tab & Multi-Video Fix:** Replaced the single shared `activeVideo` pointer and 15-second polling cutoff in `content-video.js` with per-video tracking, continuous discovery, Shadow DOM traversal, and `visibilitychange` reporting — switching to a second tab now tracks immediately without needing a reload.
-- 🌐 **SPA & `?s=&e=` URL Support:** Added `?s=&e=` query parameter parsing (e.g. ShuttleTV), guarded against `"Loading..."` / site-only placeholder titles during SPA hydration, kept the MV3 service worker alive through saves/syncs, added live popup refresh, and re-checked resume pills on SPA route changes.
+- 🌐 **SPA & `?s=&e=` URL Support:** Added `?s=&e=` query parameter parsing, guarded against `"Loading..."` / site-only placeholder titles during SPA hydration, kept the MV3 service worker alive through saves/syncs, added live popup refresh, and re-checked resume pills on SPA route changes.
 
 ---
 
@@ -93,14 +156,21 @@ The script automatically builds and maintains a clean table in your sheet:
 
 | Show Title | Season | Episode | Timestamp | Duration | Progress | Status | Scene Anchor | Last Watched | Resume Link |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: | :---: |
-| **Shogun** | S01 | E05 | 24:15 | 58:20 | 41% | 🟡 Watching | Toranaga in village | 2026-11-04 22:15 | [▶ Resume](...) |
+| **Silver Thistle** | S01 | E05 | 24:15 | 58:20 | 41% | 🟡 Watching | At the old bridge | 2026-11-04 22:15 | [▶ Resume](...) |
 
 - **Smart Upsert:** Updating an episode updates the existing row instead of making duplicate rows.
-- **Completion Detection:** When progress reaches 90%+, the status changes to **🟢 Completed**.
+- **Completion Detection:** A movie at 90%+ becomes **🟢 Completed**. A series stays **🟡 Watching**: the episode shows **Ep Done**, **+1 Ep** moves to the next one, and **✓ Done** completes the series.
 
 ### Anti-Reels & Noise Filtering
 - Ignores Facebook, Instagram, TikTok, Threads, Twitter/X, and YouTube Shorts.
 - Ignores any video under 7 minutes (adjustable in ⚙️ Settings).
+- YouTube and Twitch are tracked only with **🎯 Track Tab** or **Auto-track YouTube/Twitch** turned on in ⚙️ Settings.
+- Sites on your **Ignored Sites** list (⚙️ Settings, or **Ignore site** in the popup's status bar) are never tracked.
+
+### Running the Tests
+```powershell
+node test/parser.test.js
+```
 
 ### Tricky Streaming Sites
 - If a site uses custom player scripting where the title/episode isn't cleanly exposed, click **🎯 Track Tab** in the popup toolbar, verify/type the show title & episode number, and click **Save & Start Tracking Tab**.

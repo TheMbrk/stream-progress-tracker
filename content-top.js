@@ -11,14 +11,32 @@
   // Blacklist social media & short-video platforms
   if (isNoiseUrl(window.location.href)) return;
 
-  // True when the current page URL clearly points to a movie (not a series/episode)
+  // Path + query of a URL, reading a hash route (#watch/tv/50004?s=1&e=6) as the real route.
+  // Same rule as routeOf() in parser.js, kept small here so the page script stays lightweight.
+  function pageRoute(url) {
+    const parsed = new URL(url);
+    const params = new URLSearchParams(parsed.search);
+    let path = parsed.pathname;
+    if (/^#!?(?:\/|(?:watch|tv|movies?|films?|series|shows?|anime|episodes?|play|embed|title|details?)\b)/i.test(parsed.hash)) {
+      const route = parsed.hash.replace(/^#!?/, "");
+      const qIndex = route.indexOf("?");
+      path = (parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")) +
+        (qIndex >= 0 ? route.slice(0, qIndex) : route).replace(/^\/*/, "/");
+      if (qIndex >= 0) {
+        for (const [name, value] of new URLSearchParams(route.slice(qIndex + 1))) params.set(name, value);
+      }
+    }
+    return { path, params };
+  }
+
+  // True when a URL clearly points to a movie (not a series/episode)
   function isMoviePageUrl(url) {
     try {
-      const parsed = new URL(url);
-      const path = parsed.pathname.toLowerCase();
+      const { path: rawPath, params } = pageRoute(url);
+      const path = rawPath.toLowerCase();
       if (/\/(?:tv|series|shows?|anime|episodes?)(?:\/|$)/.test(path)) return false;
-      if (/(?:^|\/)(?:movies?|films?|watch-movie)(?:\/|$)/.test(path)) return true;
-      const typeParam = (parsed.searchParams.get("type") || parsed.searchParams.get("media") || "").toLowerCase();
+      if (/(?:^|\/)(?:movies?|films?|watch-movie|embed-movie|movie-embed)(?:\/|$)/.test(path)) return true;
+      const typeParam = (params.get("type") || params.get("media") || "").toLowerCase();
       if (typeParam === "movie" || typeParam === "film") return true;
     } catch (e) {
       // ignore invalid URL
@@ -26,11 +44,73 @@
     return false;
   }
 
+  // True when a URL clearly points to a TV series/anime episode
+  function isSeriesPageUrl(url) {
+    try {
+      const { path: rawPath, params } = pageRoute(url);
+      const path = rawPath.toLowerCase();
+      if (/\/(?:tv|series|shows?|anime|episodes?)(?:\/|$)/.test(path)) return true;
+      if (/^\d{1,4}$/.test(params.get("episode") || "")) return true;
+      if (/^\d{1,4}$/.test(params.get("s") || "") && /^\d{1,4}$/.test(params.get("e") || "")) return true;
+    } catch (e) {
+      // ignore invalid URL
+    }
+    return false;
+  }
+
+  // Extract a formatted season/episode token from an embed player iframe URL
+  function episodeFromEmbedUrl(url) {
+    try {
+      const parsed = new URL(url);
+      const params = parsed.searchParams;
+      const num = (name) => (/^\d{1,4}$/.test(params.get(name) || "") ? parseInt(params.get(name), 10) : null);
+      const season = num("season") ?? num("s");
+      const episode = num("episode") ?? num("e");
+      if (episode !== null) {
+        return season !== null ? `S${season}E${episode}` : `Episode ${episode}`;
+      }
+      const tvPath = parsed.pathname.match(/\/(?:tv|series|shows?|anime)\/[^/]+\/(\d{1,2})\/(\d{1,4})\/?$/i);
+      if (tvPath) {
+        return `S${parseInt(tvPath[1], 10)}E${parseInt(tvPath[2], 10)}`;
+      }
+    } catch (e) {
+      // ignore invalid URL
+    }
+    return "";
+  }
+
+  // Player <iframe>s that look like the episode/movie embed, best first (media embed URL, then size).
+  function findPlayerIframes() {
+    const candidates = [];
+    for (const iframe of document.querySelectorAll("iframe[src]")) {
+      const src = iframe.getAttribute("src") || "";
+      if (!src || /^about:|^javascript:/i.test(src) || isNoiseUrl(src)) continue;
+      let absSrc = src;
+      try {
+        absSrc = new URL(src, window.location.href).href;
+      } catch (e) {
+        continue;
+      }
+      const rect = iframe.getBoundingClientRect ? iframe.getBoundingClientRect() : { width: 0, height: 0 };
+      const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      const isLarge = rect.width >= 200 && rect.height >= 120;
+      const allowsFs = iframe.hasAttribute("allowfullscreen") || /fullscreen/i.test(iframe.getAttribute("allow") || "");
+      const looksLikeMediaEmbed = isMoviePageUrl(absSrc) || isSeriesPageUrl(absSrc) || /\/(?:embed|player)\//i.test(absSrc);
+      if (!isLarge && !allowsFs && !looksLikeMediaEmbed) continue;
+      candidates.push({ iframe, absSrc, area, looksLikeMediaEmbed });
+    }
+    candidates.sort((a, b) => Number(b.looksLikeMediaEmbed) - Number(a.looksLikeMediaEmbed) || b.area - a.area);
+    return candidates;
+  }
+
   // Scrape rich metadata from common streaming site DOM structures
   function scrapeDomMetadata() {
     let domTitle = "";
     let domEpisode = "";
     let domMediaType = "";
+    const playerIframes = findPlayerIframes();
+    // Sent with every check so the worker parses the same embed URL for resume as for tracking.
+    const embedUrl = playerIframes.length ? playerIframes[0].absSrc : "";
 
     const urlIsMovie = isMoviePageUrl(window.location.href);
     if (urlIsMovie) {
@@ -47,8 +127,22 @@
       }
     }
 
-    // 1. Check common show title headings & breadcrumbs
-    const titleSelectors = [
+    // Helper: pick the first candidate heading/meta that looks like a real show/movie title
+    function isUsableTitleCandidate(text) {
+      const cleaned = (text || "").replace(/\s+/g, " ").trim();
+      if (cleaned.length < 2 || cleaned.length > 140) return false;
+      if (typeof isPlaceholderOrSiteTitle === "function" && isPlaceholderOrSiteTitle(cleaned, window.location.href)) {
+        return false;
+      }
+      return !(typeof isSectionHeading === "function" && isSectionHeading(cleaned)); // "Cast", "Trailers"
+    }
+
+    function isInsideChromeContainer(el) {
+      return Boolean(el && el.closest && el.closest("header, nav, footer, [role='banner'], [role='navigation']"));
+    }
+
+    // 1. Check common show title headings & breadcrumbs (skipping placeholders/site logos)
+    const specificTitleSelectors = [
       "h1.film-name a",
       "h1.film-name",
       "h2.film-name",
@@ -57,16 +151,69 @@
       ".anime-title",
       ".detail-title",
       ".detail-info .title",
-      ".breadcrumb li:nth-last-child(2) a",
-      ".breadcrumb li:nth-last-child(2)",
-      "[itemprop='name']"
+      "[data-testid*='title' i]"
     ];
 
-    for (const sel of titleSelectors) {
-      const el = document.querySelector(sel);
-      if (el && el.textContent.trim().length > 1) {
-        domTitle = el.textContent.trim();
-        break;
+    for (const sel of specificTitleSelectors) {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (isUsableTitleCandidate(text)) {
+          domTitle = text;
+          break;
+        }
+      }
+      if (domTitle) break;
+    }
+
+    // 1b. Modern React/Tailwind SPAs often render plain <h1> inside <main> without legacy class names
+    if (!domTitle) {
+      const headingSelectors = ["main h1", "article h1", "h1", "main h2"];
+      for (const sel of headingSelectors) {
+        const els = document.querySelectorAll(sel);
+        for (const el of els) {
+          if (isInsideChromeContainer(el)) continue;
+          const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (isUsableTitleCandidate(text)) {
+            domTitle = text;
+            break;
+          }
+        }
+        if (domTitle) break;
+      }
+    }
+
+    // 1c. Fallback to Open Graph / Twitter title meta tags
+    if (!domTitle) {
+      const metaSelectors = ["meta[property='og:title']", "meta[name='twitter:title']"];
+      for (const sel of metaSelectors) {
+        const content = document.querySelector(sel)?.getAttribute("content") || "";
+        const text = content.replace(/\s+/g, " ").trim();
+        if (isUsableTitleCandidate(text)) {
+          domTitle = text;
+          break;
+        }
+      }
+    }
+
+    // 1d. Fallback to breadcrumbs and schema.org itemprop='name' (skipping "Home" / nav labels)
+    if (!domTitle) {
+      const fallbackSelectors = [
+        ".breadcrumb li:nth-last-child(2) a",
+        ".breadcrumb li:nth-last-child(2)",
+        "[itemprop='name']"
+      ];
+      for (const sel of fallbackSelectors) {
+        const els = document.querySelectorAll(sel);
+        for (const el of els) {
+          if (isInsideChromeContainer(el)) continue;
+          const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (isUsableTitleCandidate(text)) {
+            domTitle = text;
+            break;
+          }
+        }
+        if (domTitle) break;
       }
     }
 
@@ -111,18 +258,57 @@
       }
     }
 
-    return { domTitle, domEpisode, domMediaType };
+    // 3. Fallback to primary player <iframe> metadata (some SPAs render only a full-screen embed iframe)
+    if (!domTitle || !domMediaType || (!domEpisode && domMediaType !== "movie")) {
+      for (const { iframe, absSrc } of playerIframes) {
+        if (!domTitle) {
+          const iframeTitle = (iframe.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+          if (isUsableTitleCandidate(iframeTitle)) {
+            domTitle = iframeTitle;
+          }
+        }
+        if (!domMediaType) {
+          if (isMoviePageUrl(absSrc)) {
+            domMediaType = "movie";
+          } else if (isSeriesPageUrl(absSrc)) {
+            domMediaType = "series";
+          }
+        }
+        if (!domEpisode && domMediaType !== "movie") {
+          const embedEp = episodeFromEmbedUrl(absSrc);
+          if (embedEp) {
+            domEpisode = embedEp;
+          }
+        }
+        if (domTitle && domMediaType && (domMediaType === "movie" || domEpisode)) break;
+      }
+    }
+
+    return { domTitle, domEpisode, domMediaType, embedUrl };
   }
 
   let lastCheckedUrl = "";
   let resumeCheckTimer = null;
   let shownWhileVisibleForUrl = "";
+  let resumeRetryCount = 0;
 
   // Wait for DOM readiness
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);
   } else {
     init();
+  }
+
+  function hasUsablePageTitle(rawTitle, domTitle) {
+    const check = (t) => {
+      const cleaned = (t || "").replace(/\s+/g, " ").trim();
+      if (cleaned.length < 2) return false;
+      if (typeof isPlaceholderOrSiteTitle === "function" && isPlaceholderOrSiteTitle(cleaned, window.location.href)) {
+        return false;
+      }
+      return true;
+    };
+    return check(domTitle) || check(rawTitle);
   }
 
   function scheduleResumeCheck(forceReset = false) {
@@ -134,6 +320,7 @@
     if (currentUrl !== lastCheckedUrl) {
       lastCheckedUrl = currentUrl;
       shownWhileVisibleForUrl = "";
+      resumeRetryCount = 0;
       const existing = document.getElementById("spt-resume-host");
       if (existing && existing.parentNode) {
         existing.parentNode.removeChild(existing);
@@ -146,21 +333,29 @@
     if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
     // Delay slightly to allow SPA router, player scripts, and site title to settle
     resumeCheckTimer = setTimeout(async () => {
+      resumeCheckTimer = null;
       if (document.hidden || window.location.href !== currentUrl) return;
-      shownWhileVisibleForUrl = currentUrl;
       try {
-        const { domTitle, domEpisode, domMediaType } = scrapeDomMetadata();
+        const { domTitle, domEpisode, domMediaType, embedUrl } = scrapeDomMetadata();
+        const titleReady = hasUsablePageTitle(document.title, domTitle);
         const response = await chrome.runtime.sendMessage({
           type: "CHECK_RESUME",
           rawTitle: document.title,
           url: window.location.href,
           domTitle: domTitle,
           domEpisode: domEpisode,
-          domMediaType: domMediaType
+          domMediaType: domMediaType,
+          embedUrl: embedUrl
         });
 
         if (response && response.canResume && response.show) {
+          shownWhileVisibleForUrl = currentUrl;
           showResumeNotification(response.show);
+        } else if (titleReady || resumeRetryCount >= 4) {
+          // Lock once the SPA title has resolved (or after ~10s of waiting)
+          shownWhileVisibleForUrl = currentUrl;
+        } else {
+          resumeRetryCount++;
         }
       } catch (err) {
         // Context invalidated if extension updated
@@ -178,12 +373,28 @@
       }
     });
 
-    // Re-check when an SPA (like ShuttleTV) switches shows/episodes without a full page reload
+    // Re-check when an SPA switches shows/episodes without a full page reload
     window.addEventListener("popstate", () => scheduleResumeCheck(false));
     window.addEventListener("hashchange", () => scheduleResumeCheck(false));
-    setInterval(() => {
+    const spaTimer = setInterval(() => {
+      try {
+        if (!chrome.runtime || !chrome.runtime.id) {
+          clearInterval(spaTimer);
+          return;
+        }
+      } catch (e) {
+        clearInterval(spaTimer);
+        return;
+      }
       if (window.location.href !== lastCheckedUrl) {
         scheduleResumeCheck(false);
+      } else if (!resumeCheckTimer && !document.hidden && shownWhileVisibleForUrl !== window.location.href && resumeRetryCount < 4) {
+        // Retry once an async SPA title (e.g. TMDB fetch) finishes populating. Only when no check is
+        // already waiting: this 1.5 s tick used to cancel the 1.8 s check every time, so it never ran.
+        const { domTitle } = scrapeDomMetadata();
+        if (hasUsablePageTitle(document.title, domTitle)) {
+          scheduleResumeCheck(false);
+        }
       }
     }, 1500);
   }
@@ -191,13 +402,14 @@
   // Respond to metadata queries from popup
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "GET_PAGE_METADATA") {
-      const { domTitle, domEpisode, domMediaType } = scrapeDomMetadata();
+      const { domTitle, domEpisode, domMediaType, embedUrl } = scrapeDomMetadata();
       sendResponse({
         url: window.location.href,
         rawTitle: document.title,
         domTitle: domTitle,
         domEpisode: domEpisode,
-        domMediaType: domMediaType
+        domMediaType: domMediaType,
+        embedUrl: embedUrl
       });
       return true;
     }
@@ -284,6 +496,11 @@
       .btn-jump:active {
         transform: scale(0.96);
       }
+      .btn-jump:disabled {
+        opacity: 0.7;
+        cursor: default;
+        transform: none;
+      }
       .btn-close {
         background: transparent;
         border: none;
@@ -319,7 +536,7 @@
       </div>
       <div class="text-group">
         <span class="title">${escapeHtml(show.title)}${escapeHtml(episodeStr)}</span>
-        <span class="subtext">Resume from <b>${show.formattedTime}</b>${escapeHtml(anchorStr)}</span>
+        <span class="subtext" id="spt-subtext">Resume from <b>${escapeHtml(show.formattedTime)}</b>${escapeHtml(anchorStr)}</span>
       </div>
       <button class="btn-jump" id="spt-jump-btn">Jump</button>
       <button class="btn-close" id="spt-close-btn" title="Dismiss">
@@ -331,26 +548,52 @@
     shadow.appendChild(pill);
     document.body.appendChild(host);
 
-    // Jump button handler
-    const jumpBtn = shadow.getElementById("spt-jump-btn");
-    jumpBtn.addEventListener("click", () => {
-      chrome.runtime.sendMessage({
-        type: "TRIGGER_SEEK",
-        targetTime: show.currentTime
-      });
+    // Auto dismiss after 14 seconds (replaced by a shorter timer once Jump is clicked)
+    let autoDismissTimer = setTimeout(() => {
       dismissNotification(host, pill);
+    }, 14000);
+
+    const subtext = shadow.getElementById("spt-subtext");
+    const showFeedback = (text, dismissAfterMs) => {
+      subtext.textContent = text;
+      clearTimeout(autoDismissTimer);
+      if (dismissAfterMs) {
+        autoDismissTimer = setTimeout(() => dismissNotification(host, pill), dismissAfterMs);
+      }
+    };
+
+    // Jump button handler: wait for the worker's answer instead of assuming the seek worked
+    const jumpBtn = shadow.getElementById("spt-jump-btn");
+    jumpBtn.addEventListener("click", async () => {
+      jumpBtn.disabled = true;
+      jumpBtn.textContent = "…";
+      let res = null;
+      try {
+        res = await chrome.runtime.sendMessage({ type: "TRIGGER_SEEK", targetTime: show.currentTime });
+      } catch (err) {
+        res = null; // extension reloaded or worker unreachable
+      }
+      const time = show.formattedTime || "";
+      if (res && res.status === "jumped") {
+        jumpBtn.style.display = "none";
+        showFeedback(`Jumped to ${time}`, 1800);
+      } else if (res && res.status === "queued") {
+        // Click-to-play embeds: the player frame holds the seek for 60 s and applies it on Play
+        jumpBtn.style.display = "none";
+        showFeedback(`Queued — click Play to jump to ${time}`, 5000);
+      } else {
+        jumpBtn.disabled = false;
+        jumpBtn.textContent = "Jump";
+        showFeedback("Couldn't reach the player. Press Play, then Jump again.", 14000);
+      }
     });
 
     // Close button handler
     const closeBtn = shadow.getElementById("spt-close-btn");
     closeBtn.addEventListener("click", () => {
+      clearTimeout(autoDismissTimer);
       dismissNotification(host, pill);
     });
-
-    // Auto dismiss after 14 seconds
-    setTimeout(() => {
-      dismissNotification(host, pill);
-    }, 14000);
   }
 
   function dismissNotification(host, pill) {

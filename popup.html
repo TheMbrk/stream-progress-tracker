@@ -17,7 +17,7 @@
         <div>
           <h1>Stream Tracker</h1>
           <div class="header-sub">
-            <span class="version-label">v1.3.0 • Series & Movies</span>
+            <span class="version-label" id="version-label">Series & Movies</span>
             <span id="sheets-badge" class="badge-sheets local">⚪ Local Only</span>
           </div>
         </div>
@@ -28,6 +28,9 @@
         </button>
       </div>
     </header>
+
+    <!-- Active tab status: tracking / paused / ignored / not tracking -->
+    <div id="tab-status" class="tab-status hidden" role="status"></div>
 
     <!-- Settings Panel (Collapsible) -->
     <section id="settings-panel" class="settings-panel hidden">
@@ -54,6 +57,25 @@
           </div>
         </div>
 
+        <div class="settings-row">
+          <div>
+            <label for="auto-track-video-sites">Auto-track YouTube/Twitch:</label>
+            <div class="sub-label">Off: only tabs you tag with 🎯 Track Tab</div>
+          </div>
+          <input type="checkbox" id="auto-track-video-sites" class="settings-check" />
+        </div>
+
+        <div class="settings-block">
+          <label for="ignored-site-input">Ignored Sites:</label>
+          <div class="sub-label">Never tracked, whatever plays there.</div>
+          <div class="input-with-button">
+            <input type="text" id="ignored-site-input" placeholder="example.com" />
+            <button id="btn-add-ignored-site" class="btn btn-secondary">Add</button>
+          </div>
+          <button id="btn-ignore-current-site" class="btn btn-secondary full-width">🚫 Ignore this tab's site</button>
+          <ul id="ignored-sites-list" class="ignored-sites-list"></ul>
+        </div>
+
         <div class="script-help">
           <small>💡 <b>Multi-PC Sync:</b> Paste the same Web App URL on any computer to sync your shows, episodes, and resume timestamps automatically.</small>
         </div>
@@ -71,7 +93,7 @@
           <button type="button" class="type-toggle-btn active" data-type="series">📺 Series</button>
           <button type="button" class="type-toggle-btn" data-type="movie">🎬 Movie</button>
         </div>
-        <input type="text" id="manual-title-input" placeholder="Series Title (e.g. Shogun)" />
+        <input type="text" id="manual-title-input" placeholder="Series Title (e.g. Silver Thistle)" />
         <div class="manual-inputs-row" id="manual-series-fields">
           <input type="number" id="manual-season-input" placeholder="Season #" min="1" />
           <input type="text" id="manual-episode-input" placeholder="Episode (e.g. E05 or 5)" />
